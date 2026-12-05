@@ -26,7 +26,7 @@ jobs:
           - { id: windows-amd64, os: windows-2025 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build shared library
         if: runner.os != 'Windows' && matrix.id != 'linux-amd64-alpine'
         run: sh scripts/build-libpg-query.sh "$LIBPG_QUERY_REF" "$PWD/out"
@@ -49,7 +49,7 @@ jobs:
         shell: msys2 {0}
         run: sh scripts/build-libpg-query.sh "$LIBPG_QUERY_REF" "$PWD/out"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.id }}
           path: out/
@@ -59,13 +59,13 @@ jobs:
     needs: native
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: actions/download-artifact@v4
+      - uses: gradle/actions/setup-gradle@v5
+      - uses: actions/download-artifact@v7
         with:
           path: pgd-cli/native-libs
       - name: Test the parser and build the distribution
@@ -76,7 +76,7 @@ jobs:
           ./gradlew :pgd-cli:distZip :pgd-cli:distTar
           test -s pgd-cli/build/distributions/pgd.zip
           test -s pgd-cli/build/distributions/pgd.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: distribution
           path: |
@@ -91,12 +91,12 @@ jobs:
       matrix: *platforms
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           name: distribution
           path: dist
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: matrix.id != 'linux-amd64-alpine'
         with:
           distribution: temurin
@@ -137,11 +137,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: distribution
           path: dist
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
