@@ -308,14 +308,19 @@ succeeds.
 brew install libpg_query      # or your platform's package
 ```
 
-It needs **Java 22 or newer** (where FFM was finalised) and the shared library
-on disk. pgd looks in `java.library.path`, then the usual system directories;
-`PGD_LIBPG_QUERY` (or `-Dpgd.libpgquery.path=`) points it somewhere specific.
-`PGD_NO_NATIVE=1` turns it off.
+The parser needs **Java 22 or newer** (where FFM was finalised). The CLI release
+archives bundle the parser for Linux x64 (glibc and Alpine), macOS x64 and
+arm64, and Windows x64. The parser loads from `native/` beside the distribution's
+`lib/` directory. On macOS arm64, pass `--url` to use an existing PostgreSQL
+server with an arm64 JVM.
 
-On Java 24+ the JVM warns that a restricted method was called. Silence it with
-`PGD_OPTS="--enable-native-access=ALL-UNNAMED"` — it cannot go in the launcher
-itself, because the flag does not exist on Java 17, which pgd still runs on.
+Set `PGD_LIBPG_QUERY` or `-Dpgd.libpgquery.path=` to override library selection.
+Without a bundled library, pgd searches `java.library.path` and the usual system
+directories. `PGD_NO_NATIVE=1` disables the parser.
+
+The CLI launchers enable native access by default and support Java 17 for
+conservative analysis. If you invoke the CLI main class directly on Java 24
+or newer, pass `--enable-native-access=ALL-UNNAMED` to enable native access.
 
 ### Types
 

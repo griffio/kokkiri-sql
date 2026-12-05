@@ -494,10 +494,9 @@ missing (PGD5002) rather than quietly downgrading. `example/db` pins
 where Homebrew puts the library, so lookup walks an explicit search path before
 falling back to the loader.
 
-Java 24+ warns on every restricted method call. The flag that silences it,
-`--enable-native-access`, cannot go in the launcher script: it does not exist on
-Java 17, which pgd still supports, and an unknown launcher option is fatal.
-`PGD_OPTS` is the documented answer until the tool's own floor moves past 22.
+Java 24+ warns on restricted method calls. The CLI launchers pass
+`--enable-native-access=ALL-UNNAMED`, which Java 17 also accepts. The FFM
+implementation still requires Java 22 or newer.
 
 
 ## 16. What building M7 changed

@@ -4,3 +4,4 @@ build/
 .DS_Store
 .idea/
 *.iml
+/pgd-cli/native-libs/

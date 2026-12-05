@@ -82,11 +82,7 @@ public class FfmPgQueryParser : SqlParser {
         const val TREE_OFFSET = 0L
         val ERROR_OFFSET: Long = PARSE_RESULT.byteOffset(MemoryLayout.PathElement.groupElement("error"))
 
-        /**
-         * Where the library is looked up, in order. The bare name is last
-         * because macOS does not reliably search /usr/local/lib for it, which
-         * is exactly where Homebrew puts it.
-         */
+        // Search these directories before relying on the system loader.
         val SEARCH_DIRECTORIES: List<String> = listOf(
             "/opt/homebrew/lib",
             "/usr/local/lib",
@@ -105,6 +101,8 @@ public class FfmPgQueryParser : SqlParser {
                 return SymbolLookup.libraryLookup(file, arena)
             }
 
+            bundled(fileName)?.let { return SymbolLookup.libraryLookup(it, arena) }
+
             val fromLibraryPath = System.getProperty("java.library.path").orEmpty()
                 .split(File.pathSeparator)
                 .filter { it.isNotBlank() }
@@ -115,6 +113,34 @@ public class FfmPgQueryParser : SqlParser {
                 }
             }
             return SymbolLookup.libraryLookup(fileName, arena)
+        }
+
+        fun bundled(fileName: String): Path? {
+            val jar = runCatching {
+                Path.of(FfmPgQueryParser::class.java.protectionDomain.codeSource.location.toURI())
+            }.getOrNull() ?: return null
+            val lib = jar.parent ?: return null
+            if (lib.fileName?.toString() != "lib" || !jar.isRegularFile()) return null
+            val home = lib.parent ?: return null
+            val platform = platform() ?: return null
+            return home.resolve("native").resolve(platform).resolve(fileName)
+                .takeIf { it.isRegularFile() }
+        }
+
+        fun platform(): String? {
+            val os = System.getProperty("os.name").lowercase()
+            val arch = when (System.getProperty("os.arch").lowercase()) {
+                "amd64", "x86_64" -> "amd64"
+                "aarch64", "arm64" -> "arm64"
+                else -> return null
+            }
+            return when {
+                os.startsWith("mac") || os == "darwin" -> "darwin-$arch"
+                os.startsWith("windows") -> "windows-$arch"
+                os == "linux" && Path.of("/etc/alpine-release").isRegularFile() -> "linux-$arch-alpine"
+                os == "linux" -> "linux-$arch"
+                else -> null
+            }
         }
     }
 }

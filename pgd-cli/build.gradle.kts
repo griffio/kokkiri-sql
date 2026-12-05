@@ -14,4 +14,16 @@ dependencies {
 application {
     applicationName = "pgd"
     mainClass.set("io.pgdescribe.cli.MainKt")
+    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
+}
+
+distributions.named("main") {
+    contents {
+        from("native-libs") { into("native") }
+    }
+}
+
+tasks.named<Tar>("distTar") {
+    compression = Compression.GZIP
+    archiveExtension.set("tar.gz")
 }
