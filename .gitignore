@@ -5,3 +5,4 @@ build/
 .idea/
 *.iml
 /pgd-cli/native-libs/
+!/gradle/wrapper/gradle-wrapper.jar
