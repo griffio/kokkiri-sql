@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 git clone --depth 1 --branch "$ref" https://github.com/pganalyze/libpg_query.git "$work/source"
 cd "$work/source"
 
-case "$(uname -s)" in
+case "${MSYSTEM:-$(uname -s)}" in
     Darwin)
         MACOSX_DEPLOYMENT_TARGET=11.0 make -j2 build_shared CFLAGS=-std=gnu11
         cp libpg_query.dylib "$out/"
@@ -23,7 +23,7 @@ case "$(uname -s)" in
         make -j2 build_shared CFLAGS=-std=gnu11 LDFLAGS="-pthread -Wl,-z,defs" LIBS=-lm
         cp libpg_query.so "$out/"
         ;;
-    MINGW64*)
+    UCRT64|MINGW64*)
         make -j2 build CC=gcc CFLAGS=-std=gnu11
         gcc -shared -static -static-libgcc -pthread -o "$out/pg_query.dll" \
             -Wl,--export-all-symbols,--whole-archive libpg_query.a -Wl,--no-whole-archive -lws2_32
