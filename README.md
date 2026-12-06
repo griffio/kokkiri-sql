@@ -30,6 +30,34 @@ still an open decision — see [docs/PLAN.md](docs/PLAN.md) §17.
 
 ## Quick start
 
+### Install from GitHub Releases
+
+The `pgd` CLI runs on Java 17 or newer. Use Java 22 or newer to enable precise
+nullability analysis with the bundled parser.
+
+Download the [latest release](https://github.com/griffio/kokkiri-sql/releases/latest).
+
+```bash
+curl -fL -o pgd.zip \
+  https://github.com/griffio/kokkiri-sql/releases/latest/download/pgd.zip
+```
+
+To pin a specific version, use its release tag, for example `v0.1.0`.
+
+```bash
+curl -fL -o pgd.zip \
+  https://github.com/griffio/kokkiri-sql/releases/download/v0.1.0/pgd.zip
+```
+
+Extract the archive to your preferred directory and check that the CLI runs.
+
+```bash
+mkdir -p ~/tools && unzip -q pgd.zip -d ~/tools
+~/tools/pgd/bin/pgd --help
+```
+
+### Try the example from a source checkout
+
 ```bash
 ./gradlew :pgd-cli:installDist
 pgd-cli/build/install/pgd/bin/pgd check --dir example/db
