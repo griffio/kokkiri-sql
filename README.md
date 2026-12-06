@@ -28,6 +28,25 @@ jsonb, per-column nullability proved with Postgres' own parser, plus `COPY`
 bulk loading, JDBC batching and exact-cardinality queries. The R2DBC target is
 still an open decision — see [docs/PLAN.md](docs/PLAN.md) §17.
 
+## What works well for LLMs
+
+- **A small amount of context is enough to start.** `schema.md` gives an agent
+  the current tables, columns, and keys in one file. Named queries use native
+  PostgreSQL syntax, and the generated Kotlin puts their SQL and comments next
+  to the typed function signatures. The agent can see what a query does and
+  how to call it without reconstructing the migration history.
+- **The CLI gives agents and CI the same feedback.** `pgd check` asks real
+  PostgreSQL to describe the queries against the migrations without writing
+  project files. Diagnostics point to the SQL source, carry stable codes, and
+  include hints when available. `pgd generate` turns the checked queries into
+  Kotlin signatures and handles the JDBC bindings and row mapping. Gradle
+  brings the same analysis into the build, where the Kotlin compiler checks
+  the call sites against the generated signatures.
+- **The same CLI can check a rolling deploy.** `pgd check --queries` can describe
+  the deployed release's SQL against the proposed migrations. An agent can
+  catch a removed column still used by a running instance even when the new
+  queries pass against the new schema. [See the rolling-deploy example](#checking-a-migration-against-code-that-is-already-deployed).
+
 ## Quick start
 
 ### Install from GitHub Releases
