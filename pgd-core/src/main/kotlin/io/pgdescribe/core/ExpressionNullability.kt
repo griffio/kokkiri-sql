@@ -39,18 +39,17 @@ internal object ExpressionNullability {
     private val ARITHMETIC = setOf("+", "-", "*")
 
     /**
-     * The 1-based result positions proven non-null, and how many result
+     * The proofs by 1-based result position, and how many result
      * columns the target list describes; null when it cannot be matched
      * positionally.
      */
-    fun analyze(statement: JsonObject): Pair<Set<Int>, Int>? {
+    fun analyze(statement: JsonObject): Pair<Map<Int, String>, Int>? {
         val select = statement.node("SelectStmt") ?: return null
         val targets = select.plainTargets() ?: return null
         val scope = Scope.of(select, emptyMap())
-        val proven = targets.withIndex()
-            .filter { (_, target) -> target["val"]?.let { scope.nonNull(it, 0) } == true }
-            .map { it.index + 1 }
-            .toSet()
+        val proven = targets.mapIndexedNotNull { index, target ->
+            target["val"]?.let { scope.proof(it, 0) }?.let { index + 1 to it }
+        }.toMap()
         return proven to targets.size
     }
 
@@ -70,53 +69,59 @@ internal object ExpressionNullability {
         private val groupingSets: Boolean,
     ) {
 
-        fun nonNull(element: JsonElement, depth: Int): Boolean {
-            if (depth > MAX_DEPTH) return false
-            val (kind, node) = (element as? JsonObject)?.single() ?: return false
+        fun proof(element: JsonElement, depth: Int): String? {
+            if (depth > MAX_DEPTH) return null
+            val (kind, node) = (element as? JsonObject)?.single() ?: return null
             return when (kind) {
-                "TypeCast" -> node["arg"]?.let { nonNull(it, depth + 1) } == true
-                "A_Const" -> node.flag("isnull") != true
-                "FuncCall" -> isCount(node)
-                "NullTest", "BooleanTest" -> true
+                "TypeCast" -> node["arg"]?.let { proof(it, depth + 1) }
+                "A_Const" -> if (node.flag("isnull") != true) "The value is a non-NULL literal." else null
+                "FuncCall" -> if (isCount(node)) "count(...) returns zero when it counts no rows." else null
+                "NullTest", "BooleanTest" -> "The test always returns TRUE or FALSE."
                 "SubLink" -> when (node.text("subLinkType")) {
-                    "EXISTS_SUBLINK", "ARRAY_SUBLINK" -> true
-                    "EXPR_SUBLINK" -> isCountSubquery(node["subselect"])
+                    "EXISTS_SUBLINK" -> "EXISTS always returns TRUE or FALSE."
+                    "ARRAY_SUBLINK" -> "ARRAY(...) returns an empty array when its subquery has no rows."
+                    "EXPR_SUBLINK" -> if (isCountSubquery(node["subselect"])) {
+                        "The scalar count subquery always returns a single row with a non-NULL count."
+                    } else null
                     // ANY, ALL and row comparisons yield NULL when a NULL is compared.
-                    else -> false
+                    else -> null
                 }
 
-                "CoalesceExpr" -> node.list("args").any { nonNull(it, depth + 1) }
+                "CoalesceExpr" -> if (node.list("args").any { proof(it, depth + 1) != null }) {
+                    "COALESCE has an argument proven non-NULL."
+                } else null
                 "A_Expr" -> {
                     val operator = node.list("name").singleOrNull()?.string()
                     val left = node["lexpr"]
                     val right = node["rexpr"]
-                    node.text("kind") == "AEXPR_OP" &&
+                    val proven = node.text("kind") == "AEXPR_OP" &&
                         operator in ARITHMETIC &&
-                        right != null && nonNull(right, depth + 1) &&
+                        right != null && proof(right, depth + 1) != null &&
                         // A unary minus has no left operand.
-                        (left == null || nonNull(left, depth + 1))
+                        (left == null || proof(left, depth + 1) != null)
+                    if (proven) "The operands of $operator are proven non-NULL, assuming the built-in operator." else null
                 }
 
                 "ColumnRef" -> column(node, depth)
-                else -> false
+                else -> null
             }
         }
 
-        private fun column(node: JsonObject, depth: Int): Boolean {
+        private fun column(node: JsonObject, depth: Int): String? {
             // ROLLUP and friends null grouped columns in their subtotal rows.
-            if (groupingSets) return false
-            val fields = node.list("fields").map { it.string() ?: return false }
+            if (groupingSets) return null
+            val fields = node.list("fields").map { it.string() ?: return null }
             val (source, name) = when (fields.size) {
-                1 -> (from.values.singleOrNull() ?: return false) to fields[0]
-                2 -> (from[fields[0]] ?: return false) to fields[1]
-                else -> return false
+                1 -> (from.values.singleOrNull() ?: return null) to fields[0]
+                2 -> (from[fields[0]] ?: return null) to fields[1]
+                else -> return null
             }
-            if (source.nullable) return false
-            val select = source.select ?: return false
-            val targets = select.plainTargets() ?: return false
-            val target = targets.filter { outputName(it) == name }.singleOrNull() ?: return false
-            val expression = target["val"] ?: return false
-            return of(select, source.ctes).nonNull(expression, depth + 1)
+            if (source.nullable) return null
+            val select = source.select ?: return null
+            val targets = select.plainTargets() ?: return null
+            val target = targets.filter { outputName(it) == name }.singleOrNull() ?: return null
+            val expression = target["val"] ?: return null
+            return of(select, source.ctes).proof(expression, depth + 1)
         }
 
         companion object {

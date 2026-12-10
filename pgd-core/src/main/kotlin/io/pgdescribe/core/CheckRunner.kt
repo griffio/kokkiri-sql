@@ -35,6 +35,7 @@ public data class ProjectAnalysis(
      * than leaving it to a log line.
      */
     val nullability: String? = null,
+    val postgresVersion: String? = null,
 ) {
     public val ok: Boolean get() = diagnostics.none { it.severity == Severity.ERROR }
 
@@ -118,8 +119,10 @@ public object ProjectAnalyzer {
         log(
             if (parser != null) {
                 "Nullability: proving with ${parser.description}"
-            } else {
+            } else if (config.nullability == NullabilityMode.AUTO) {
                 "Nullability: conservative (Postgres' parser not installed)"
+            } else {
+                "Nullability: conservative"
             },
         )
         val nullability = when {
@@ -131,6 +134,7 @@ public object ProjectAnalyzer {
 
         val analyzed = mutableListOf<AnalyzedQuery>()
         var catalog = PgCatalog.EMPTY
+        var postgresVersion: String? = null
         val server = if (config.existingUrl != null) {
             ExistingPostgresServer(config.existingUrl)
         } else {
@@ -158,6 +162,7 @@ public object ProjectAnalyzer {
                     )
 
                     catalog = PgCatalog.read(connection)
+                    postgresVersion = connection.metaData.databaseProductVersion
 
                     val analyzer = QueryAnalyzer(connection, parser)
                     val signatureReader = signatureTypes?.let { SignatureTypeReader(connection) }
@@ -184,6 +189,7 @@ public object ProjectAnalyzer {
             queriesParsed = queries.size,
             catalog = catalog,
             nullability = nullability,
+            postgresVersion = postgresVersion,
         )
     }
 }

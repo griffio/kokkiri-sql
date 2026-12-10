@@ -127,6 +127,23 @@ above it, becomes the generated function's KDoc. It is not part of the
 statement, so it is never sent to Postgres, and a directive written after it is
 still read.
 
+## Inspecting a named query
+
+```bash
+pgd describe FindActiveUsers --dir db
+pgd describe FindActiveUsers --dir db --format json
+```
+
+Use the name from the `-- name:` header. `describe` uses the project's
+`pgd.toml` and migrations to show the query's source location, cardinality,
+ordered parameters and columns, and generated Kotlin signatures. The report
+includes the PostgreSQL version, effective nullability mode, and the evidence
+for each column's nullability. COPY queries list the fields supplied by each
+input row. The command writes no project files.
+
+An unknown name reports `PGD2006`, duplicate declarations report `PGD2001`,
+and errors in the selected query use the same diagnostics as `check`.
+
 ## What check reports
 
 `check` and `generate` report the same SQL and Kotlin generation errors for
@@ -156,6 +173,7 @@ and help. The CLI keeps progress and incidental logs on stderr.
 | `diagnostics` | An array of project diagnostics, or `[]` if none were reported. Each diagnostic has `severity`, `code`, `file`, `line`, and `message`, with nullable `column`, `query`, `sqlState`, `detail`, and `hint`. Lines and columns are 1-based. |
 | `deployedMigrationsApplied` | The number of deployed migrations applied by `compat`. For that command `migrationsApplied` counts the candidate migrations. |
 | `nullability` | The effective analysis mode, or `null` when unavailable. |
+| `postgresVersion`, `description` | For `describe`, the server version when available and the selected query's contract when analysis succeeds. The `parameters` and `columns` arrays are in SQL order and `columns[].evidence` gives a source and explanation. |
 | `written` | Paths reported by `generate`, or `null` when unavailable or inapplicable. |
 | `databasesDropped` | The number of databases dropped by a successful `clean`, or `null`. |
 | `help` | The usage text when help is requested, or `null`. |

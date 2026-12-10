@@ -24,6 +24,7 @@ public data class ColumnInfo(
     val baseColumn: String?,
     /** See [Nullability]; conservative, so this may be true where a proof was possible. */
     val nullable: Boolean = true,
+    val nullabilityEvidence: NullabilityEvidence? = null,
 )
 
 public data class AnalyzedQuery(
@@ -34,6 +35,8 @@ public data class AnalyzedQuery(
     val jdbcSql: String,
     /** For each `?` in [jdbcSql], the `$n` whose value is bound there. */
     val bindings: List<Int>,
+    /** A parser was available, but could not supply facts for this query. */
+    val nullabilityFallback: Boolean = false,
 )
 
 public data class QueryAnalysis(
@@ -69,17 +72,14 @@ public class QueryAnalyzer(
                 val resultMetaData = statement.metaData
                 val columnCount = resultMetaData?.columnCount ?: 0
                 val columns = (1..columnCount).map { i ->
-                    ColumnInfo(
+                    val column = ColumnInfo(
                         index = i,
                         label = copy.columns[i - 1],
                         typeName = runCatching { resultMetaData!!.getColumnTypeName(i) }.getOrNull(),
                         baseTable = copy.table,
                         baseColumn = copy.columns[i - 1],
-                        // A NOT NULL column must be supplied, so the field is non-null.
-                        nullable = runCatching {
-                            resultMetaData!!.isNullable(i) != java.sql.ResultSetMetaData.columnNoNulls
-                        }.getOrDefault(true),
                     )
+                    Nullability.fromCatalog(column, resultMetaData)
                 }
                 QueryAnalysis(
                     analyzed = AnalyzedQuery(
@@ -180,8 +180,7 @@ public class QueryAnalyzer(
                 // The parse tree is taken from the original `$n` form: `?` is not
                 // valid Postgres syntax and libpg_query would reject it.
                 val facts = parser?.parseTreeJson(query.sql)?.let { ParseTree.joinFacts(it) }
-                val nullable = Nullability.resolve(query, rewritten.masked, resultMetaData, described, facts)
-                val columns = described.mapIndexed { i, column -> column.copy(nullable = nullable[i]) }
+                val columns = Nullability.resolve(query, rewritten.masked, resultMetaData, described, facts)
 
                 diagnostics += Nullability.unknownOverrides(query, columns)
                 diagnostics += checkCardinality(query, columnCount)
@@ -193,6 +192,7 @@ public class QueryAnalyzer(
                         columns = columns,
                         jdbcSql = rewritten.jdbcSql,
                         bindings = rewritten.bindings,
+                        nullabilityFallback = parser != null && facts == null,
                     ),
                     diagnostics = diagnostics,
                 )

@@ -1,8 +1,10 @@
 package io.pgdescribe.cli
 
 import io.pgdescribe.core.CheckReport
+import io.pgdescribe.core.DescribeReport
 import io.pgdescribe.core.Diagnostic
 import io.pgdescribe.core.GenerateReport
+import io.pgdescribe.core.QueryDescription
 import io.pgdescribe.core.Reporters
 import java.io.PrintStream
 import java.nio.file.Path
@@ -39,6 +41,10 @@ private data class CliReport(
     val help: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val deployedMigrationsApplied: Int? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val postgresVersion: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val description: QueryDescription? = null,
 ) {
     val reportVersion: Int = 1
     val ok: Boolean = failure == null
@@ -54,6 +60,11 @@ internal class CliOutput(private val stdout: PrintStream, private val json: Bool
         report.ok, report.migrationsApplied, report.queriesChecked, report.diagnostics, report.nullability, report.written,
     ) { stdout.print(Reporters.toText(report, relativeTo)) }
 
+    fun described(report: DescribeReport, relativeTo: Path?): Int = checked(
+        report.ok, report.migrationsApplied, report.queriesChecked, report.diagnostics, report.nullability,
+        postgresVersion = report.postgresVersion, description = report.description,
+    ) { stdout.print(Reporters.toText(report, relativeTo)) }
+
     fun invalidConfig(diagnostics: List<Diagnostic>, relativeTo: Path?, generate: Boolean): Int =
         checked(ok = false, diagnostics = diagnostics, written = if (generate) emptyList() else null) {
             stdout.print(Reporters.toText(diagnostics, relativeTo))
@@ -67,6 +78,8 @@ internal class CliOutput(private val stdout: PrintStream, private val json: Bool
         nullability: String? = null,
         written: List<String>? = null,
         deployedMigrationsApplied: Int? = null,
+        postgresVersion: String? = null,
+        description: QueryDescription? = null,
         text: () -> Unit,
     ): Int {
         val failure = when {
@@ -75,8 +88,12 @@ internal class CliOutput(private val stdout: PrintStream, private val json: Bool
             else -> Failure(FailureCategory.VALIDATION)
         }
         return emit(
-            CliReport(failure, migrationsApplied, queriesChecked, diagnostics, nullability, written,
-                deployedMigrationsApplied = deployedMigrationsApplied),
+            CliReport(
+                failure, migrationsApplied, queriesChecked, diagnostics, nullability, written,
+                deployedMigrationsApplied = deployedMigrationsApplied,
+                postgresVersion = postgresVersion,
+                description = description,
+            ),
             if (ok) 0 else 1,
             text,
         )

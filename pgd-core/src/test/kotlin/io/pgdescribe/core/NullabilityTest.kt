@@ -8,7 +8,7 @@ import kotlin.test.assertTrue
 class NullabilityTest {
 
     private fun demotes(sql: String): Boolean =
-        Nullability.demotesEverything(SqlRewriter.toJdbc(sql).masked)
+        Nullability.demotingConstruct(SqlRewriter.toJdbc(sql).masked) != null
 
     @Test
     fun `outer joins demote`() {
@@ -70,7 +70,12 @@ class NullabilityTest {
         )
         // metaData is null here, so nothing can be proven non-null; what matters
         // is that the join no longer demotes the person columns by itself.
-        assertEquals(listOf(true, true), precise)
+        assertEquals(listOf(true, true), precise.map { it.nullable })
+        assertEquals(NullabilitySource.CONSERVATIVE_FALLBACK, precise[0].nullabilityEvidence?.source)
+        assertEquals(
+            NullabilityEvidence(NullabilitySource.OUTER_JOIN, "Outer join analysis places pet on a nullable side."),
+            precise[1].nullabilityEvidence,
+        )
     }
 
     @Test
@@ -84,7 +89,8 @@ class NullabilityTest {
             columns = listOf(ColumnInfo(1, "a", "text", baseTable = "t", baseColumn = "a")),
             facts = JoinFacts(emptySet(), demotesEverything = true),
         )
-        assertEquals(listOf(true), resolved)
+        assertTrue(resolved.single().nullable)
+        assertEquals(NullabilitySource.GROUPING_SETS, resolved.single().nullabilityEvidence?.source)
     }
 
     @Test
@@ -103,7 +109,7 @@ class NullabilityTest {
         )
         // An aggregate passes through from no column, so nothing is provable
         // and it stays nullable — the same answer the conservative path gives.
-        assertEquals(listOf(true), resolved)
+        assertTrue(resolved.single().nullable)
     }
 
     @Test
@@ -120,7 +126,7 @@ class NullabilityTest {
             columns = listOf(ColumnInfo(1, "count", "int8", baseTable = null, baseColumn = null)),
             facts = JoinFacts(sortedSetOf(), demotesEverything = false),
         )
-        assertEquals(listOf(false), resolved)
+        assertFalse(resolved.single().nullable)
     }
 
     @Test
@@ -137,6 +143,26 @@ class NullabilityTest {
             columns = listOf(ColumnInfo(1, "note", "text", baseTable = "pet", baseColumn = "note")),
             facts = JoinFacts(setOf("pet"), demotesEverything = false),
         )
-        assertEquals(listOf(false), resolved)
+        assertFalse(resolved.single().nullable)
+        assertEquals(NullabilitySource.DIRECTIVE_OVERRIDE, resolved.single().nullabilityEvidence?.source)
+    }
+
+    @Test
+    fun `an expression proof explains why a result is non-null`() {
+        val sql = "SELECT count(*) FROM person"
+        val query = QueryParser.parse("-- name: Q :exactlyone\n$sql", java.nio.file.Path.of("q.sql")).queries.single()
+        val tree = """
+            {"stmts":[{"stmt":{"SelectStmt":{"targetList":[
+              {"ResTarget":{"val":{"FuncCall":{"funcname":[{"String":{"sval":"count"}}],"agg_star":true}}}}
+            ]}}}]}
+        """.trimIndent()
+        val resolved = Nullability.resolve(
+            query, sql, null, listOf(ColumnInfo(1, "count", "int8", null, null)), ParseTree.joinFacts(tree),
+        ).single()
+        assertFalse(resolved.nullable)
+        assertEquals(
+            NullabilityEvidence(NullabilitySource.EXPRESSION_PROOF, "count(...) returns zero when it counts no rows."),
+            resolved.nullabilityEvidence,
+        )
     }
 }

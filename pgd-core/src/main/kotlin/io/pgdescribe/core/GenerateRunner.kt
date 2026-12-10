@@ -71,15 +71,21 @@ public object GenerateRunner {
     }
 }
 
-internal data class GenerationPlan(val analysis: ProjectAnalysis, val files: List<GeneratedFile>)
+internal data class GenerationPlan(
+    val analysis: ProjectAnalysis,
+    val files: List<GeneratedFile>,
+    val queries: Map<String, KotlinQuery> = emptyMap(),
+)
 
 /** Build the same Kotlin in memory for both commands before writing any files. */
-internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, log: (String) -> Unit): GenerationPlan {
-    val analysis = ProjectAnalyzer.analyze(config, log)
+internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, log: (String) -> Unit): GenerationPlan =
+    planGeneration(config, codegen, ProjectAnalyzer.analyze(config, log))
+
+internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, analysis: ProjectAnalysis): GenerationPlan {
     if (!analysis.ok) return GenerationPlan(analysis, emptyList())
 
     val registry = TypeRegistry(analysis.catalog, codegen.typeAliases)
-    val (files, problems) = CodeGenerator.generate(analysis.analyzed, codegen, registry)
+    val (files, problems, queries) = CodeGenerator.generate(analysis.analyzed, codegen, registry)
     val enumProblems = registry.enumProblems.map { problem ->
         Diagnostic(
             severity = Severity.ERROR,
@@ -92,7 +98,7 @@ internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, log: (S
     }
     val diagnostics = (analysis.diagnostics + problems + enumProblems)
         .sortedWith(compareBy({ it.file }, { it.line }, { it.code }))
-    return GenerationPlan(analysis.copy(diagnostics = diagnostics), files)
+    return GenerationPlan(analysis.copy(diagnostics = diagnostics), files, queries)
 }
 
 /** A written path, relative to the working directory when it is underneath it. */

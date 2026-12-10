@@ -45,6 +45,34 @@ public object Reporters {
         )
     }
 
+    public fun toText(report: DescribeReport, relativeTo: Path? = null): String = buildString {
+        append(diagnostics(report.diagnostics, relativeTo))
+        val query = report.description
+        if (query != null) {
+            val file = displayPath(query.file, relativeTo)
+            append("${query.name} ${query.cardinality} at $file:${query.headerLine} (SQL starts on line ${query.sqlStartLine})\n")
+        }
+        report.postgresVersion?.let { append("PostgreSQL $it\n") }
+        report.nullability?.let { append("Nullability: $it\n") }
+        if (query != null) {
+            append("\nKotlin package ${query.kotlinPackage}\n")
+            query.kotlinSignatures.forEach { append("$it\n") }
+            if (query.parameters.isNotEmpty()) {
+                append("\nParameters\n")
+                for (param in query.parameters) {
+                    append("  \$${param.index} ${param.kotlinName}: ${param.postgresType} → ${param.kotlinType}\n")
+                }
+            }
+            if (query.columns.isNotEmpty()) {
+                append(if (query.cardinality == Cardinality.COPY.tag) "\nCOPY fields\n" else "\nResult columns\n")
+                for (column in query.columns) {
+                    append("  ${column.index}. ${column.label}: ${column.postgresType} → ${column.kotlinName}: ${column.kotlinType}\n")
+                    append("     ${column.evidence.explanation}\n")
+                }
+            }
+        }
+    }
+
     /** Renders a bare diagnostic list, for problems found before any run starts. */
     public fun toText(diagnostics: List<Diagnostic>, relativeTo: Path? = null): String =
         diagnostics(diagnostics, relativeTo)
@@ -53,9 +81,7 @@ public object Reporters {
     private fun diagnostics(diagnostics: List<Diagnostic>, relativeTo: Path?): String {
         val out = StringBuilder()
         for (d in diagnostics) {
-            val file = relativeTo?.let { root ->
-                runCatching { root.relativize(Path.of(d.file)).toString() }.getOrDefault(d.file)
-            } ?: d.file
+            val file = displayPath(d.file, relativeTo)
             val position = listOfNotNull(file, d.line.toString(), d.column?.toString()).joinToString(":")
             val subject = d.query?.let { "$it: " } ?: ""
             out.append("$position: ${d.severity.name.lowercase()} [${d.code}] $subject${d.message}\n")
@@ -66,6 +92,10 @@ public object Reporters {
         if (diagnostics.isNotEmpty()) out.append('\n')
         return out.toString()
     }
+
+    private fun displayPath(file: String, relativeTo: Path?): String = relativeTo?.let { root ->
+        runCatching { root.relativize(Path.of(file)).toString() }.getOrDefault(file)
+    } ?: file
 
     private fun summary(
         queries: Int, migrations: Int, errors: Int, warnings: Int, nullability: String?, deployedMigrations: Int? = null,

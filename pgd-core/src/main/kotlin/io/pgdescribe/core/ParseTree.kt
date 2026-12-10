@@ -33,6 +33,8 @@ public data class JoinFacts(
      * target list could not be analysed.
      */
     val targetCount: Int? = null,
+    /** Explanation for each position in [provenNonNull]. */
+    val expressionProofs: Map<Int, String> = emptyMap(),
 )
 
 /**
@@ -97,8 +99,9 @@ public object ParseTree {
         return JoinFacts(
             nullableRelations = nullable,
             demotesEverything = demotes,
-            provenNonNull = expressions?.first.orEmpty(),
+            provenNonNull = expressions?.first.orEmpty().keys,
             targetCount = expressions?.second,
+            expressionProofs = expressions?.first.orEmpty(),
         )
     }
 

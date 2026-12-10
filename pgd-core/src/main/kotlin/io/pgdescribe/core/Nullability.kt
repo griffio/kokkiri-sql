@@ -1,6 +1,15 @@
 package io.pgdescribe.core
 
 import java.sql.ResultSetMetaData
+import kotlinx.serialization.Serializable
+
+@Serializable
+public enum class NullabilitySource {
+    BASE_COLUMN, OUTER_JOIN, GROUPING_SETS, EXPRESSION_PROOF, CONSERVATIVE_FALLBACK, DIRECTIVE_OVERRIDE,
+}
+
+@Serializable
+public data class NullabilityEvidence(val source: NullabilitySource, val explanation: String)
 
 /**
  * Decides whether a result column can be NULL.
@@ -39,7 +48,7 @@ internal object Nullability {
      * NOT NULL column come back NULL. Run against masked SQL so a keyword
      * inside a string literal or comment does not count.
      */
-    fun demotesEverything(maskedSql: String): Boolean = DEMOTING.containsMatchIn(maskedSql)
+    fun demotingConstruct(maskedSql: String): String? = DEMOTING.find(maskedSql)?.value
 
     fun resolve(
         query: ParsedQuery,
@@ -47,34 +56,65 @@ internal object Nullability {
         metaData: ResultSetMetaData?,
         columns: List<ColumnInfo>,
         facts: JoinFacts?,
-    ): List<Boolean> {
-        val demoteAll = if (facts != null) facts.demotesEverything else demotesEverything(maskedSql)
+    ): List<ColumnInfo> {
+        val fallback = if (facts == null) demotingConstruct(maskedSql) else null
         // Proofs about expressions are positional, so they count only when the
         // target list the parser saw is the result Postgres described.
-        val proven = facts?.takeIf { it.targetCount == columns.size }?.provenNonNull.orEmpty()
+        val aligned = facts?.takeIf { it.targetCount == columns.size }
         return columns.map { column ->
             val baseTable = column.baseTable?.lowercase()
             when {
-                column.label in query.notNullOverrides -> false
-                column.label in query.nullableOverrides -> true
+                column.label in query.notNullOverrides -> column.withEvidence(
+                    false, NullabilitySource.DIRECTIVE_OVERRIDE, "The -- notnull directive marks this column non-NULL.",
+                )
+                column.label in query.nullableOverrides -> column.withEvidence(
+                    true, NullabilitySource.DIRECTIVE_OVERRIDE, "The -- nullable directive marks this column nullable.",
+                )
                 // Ahead of the outer-join rules: count(*) and EXISTS cannot be
                 // NULL whichever side of a join they read from.
-                column.index in proven -> false
-                demoteAll -> true
+                column.index in aligned?.provenNonNull.orEmpty() -> column.withEvidence(
+                    false, NullabilitySource.EXPRESSION_PROOF,
+                    aligned?.expressionProofs?.get(column.index) ?: "The parse tree proves the expression non-NULL.",
+                )
+                facts?.demotesEverything == true -> column.withEvidence(
+                    true, NullabilitySource.GROUPING_SETS, "Grouping sets can introduce NULLs in grouped results.",
+                )
+                fallback != null -> column.withEvidence(
+                    true, NullabilitySource.CONSERVATIVE_FALLBACK,
+                    "Conservative analysis marks this column nullable because the statement contains $fallback.",
+                )
                 // The null check is not defensive: a column with no base
                 // relation — an aggregate, an EXISTS, a scalar subquery — passes
                 // through from no column at all, so the parse tree has nothing
                 // to say about it and pgjdbc answers instead. Asking anyway
                 // threw, because JoinFacts.nullableRelations is a sorted set and
                 // TreeSet.contains(null) is specified to throw.
-                facts != null && baseTable != null && baseTable in facts.nullableRelations -> true
-                metaData == null -> true
-                else -> runCatching {
-                    metaData.isNullable(column.index) != ResultSetMetaData.columnNoNulls
-                }.getOrDefault(true)
+                facts != null && baseTable != null && baseTable in facts.nullableRelations -> column.withEvidence(
+                    true, NullabilitySource.OUTER_JOIN, "Outer join analysis places ${column.baseTable} on a nullable side.",
+                )
+                else -> fromCatalog(column, metaData)
             }
         }
     }
+
+    fun fromCatalog(column: ColumnInfo, metaData: ResultSetMetaData?): ColumnInfo {
+        val base = if (column.baseTable != null && column.baseColumn != null) {
+            "Base column ${column.baseTable}.${column.baseColumn}"
+        } else {
+            "PostgreSQL column metadata"
+        }
+        return when (runCatching { metaData?.isNullable(column.index) }.getOrNull()) {
+            ResultSetMetaData.columnNoNulls -> column.withEvidence(false, NullabilitySource.BASE_COLUMN, "$base reports NOT NULL.")
+            ResultSetMetaData.columnNullable -> column.withEvidence(true, NullabilitySource.BASE_COLUMN, "$base allows NULL.")
+            else -> column.withEvidence(
+                true, NullabilitySource.CONSERVATIVE_FALLBACK,
+                "No base-column constraint or expression proof establishes nullability.",
+            )
+        }
+    }
+
+    private fun ColumnInfo.withEvidence(nullable: Boolean, source: NullabilitySource, explanation: String): ColumnInfo =
+        copy(nullable = nullable, nullabilityEvidence = NullabilityEvidence(source, explanation))
 
     /** Overrides that name a column the query does not actually return. */
     fun unknownOverrides(query: ParsedQuery, columns: List<ColumnInfo>): List<Diagnostic> {

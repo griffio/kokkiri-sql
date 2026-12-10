@@ -79,6 +79,7 @@ public data class Diagnostic(
         public const val UNKNOWN_CARDINALITY: String = "PGD2003"
         public const val ORPHAN_SQL: String = "PGD2004"
         public const val EMPTY_QUERY: String = "PGD2005"
+        public const val QUERY_NOT_FOUND: String = "PGD2006"
 
         /** Two Postgres enums, or two labels, collapse to the same Kotlin name. */
         public const val ENUM_COLLISION: String = "PGD4004"

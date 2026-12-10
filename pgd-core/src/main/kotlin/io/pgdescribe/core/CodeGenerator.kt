@@ -15,7 +15,7 @@ public data class CodeGenConfig(
     val typeAliases: Map<String, String> = emptyMap(),
 )
 
-private data class Param(
+internal data class Param(
     val name: String,
     val type: ResolvedType,
     /** The `$n` this parameter corresponds to. */
@@ -26,7 +26,7 @@ private data class Param(
     val kotlinType: String get() = type.kotlin + if (nullable) "?" else ""
 }
 
-private data class Column(
+internal data class Column(
     val property: String,
     val type: ResolvedType,
     val nullable: Boolean,
@@ -34,6 +34,14 @@ private data class Column(
 ) {
     val kotlinType: String get() = type.kotlin + if (nullable) "?" else ""
 }
+
+internal data class KotlinQuery(val params: List<Param>, val columns: List<Column>, val signatures: List<String>)
+
+internal data class GeneratedKotlin(
+    val files: List<GeneratedFile>,
+    val diagnostics: List<Diagnostic>,
+    val queries: Map<String, KotlinQuery>,
+)
 
 /**
  * Emits the most boring JDBC code possible: `PreparedStatement`, `ResultSet`,
@@ -49,9 +57,10 @@ internal object CodeGenerator {
         queries: List<AnalyzedQuery>,
         config: CodeGenConfig,
         registry: TypeRegistry,
-    ): Pair<List<GeneratedFile>, List<Diagnostic>> {
+    ): GeneratedKotlin {
         val files = mutableListOf<GeneratedFile>()
         val diagnostics = mutableListOf<Diagnostic>()
+        val contracts = mutableMapOf<String, KotlinQuery>()
         val functions = mutableMapOf<String, ParsedQuery>()
         val outputs = mutableMapOf<String, ParsedQuery>()
         val classes = mutableMapOf<String, ParsedQuery>()
@@ -104,7 +113,10 @@ internal object CodeGenerator {
 
                 val (model, problems) = modelOf(analyzed, registry)
                 diagnostics += problems
-                model?.className?.let { classes[it] = query }
+                if (model != null) {
+                    model.className?.let { classes[it] = query }
+                    contracts[query.name] = model.contract
+                }
                 model
             }
             if (models.isNotEmpty()) files += generateFile(source, path, models, config)
@@ -123,7 +135,7 @@ internal object CodeGenerator {
         if (queries.any { it.query.cardinality.isCopy }) {
             addSupportFile(generateCopySupport(config), "the generated COPY support")
         }
-        return files to diagnostics
+        return GeneratedKotlin(files, diagnostics, contracts)
     }
 
     private fun collision(
@@ -219,7 +231,7 @@ internal object CodeGenerator {
         return GeneratedFile(kotlinPath(config, "Enums.kt"), out.toString())
     }
 
-    private class Model(val text: String, val imports: Set<String>, val className: String?)
+    private class Model(val text: String, val imports: Set<String>, val className: String?, val contract: KotlinQuery)
 
     private fun modelOf(analyzed: AnalyzedQuery, registry: TypeRegistry): Pair<Model?, List<Diagnostic>> {
         val query = analyzed.query
@@ -329,17 +341,12 @@ internal object CodeGenerator {
             useScalar -> scalar.kotlinType
             else -> rowClass
         }
-        val returnType = when (query.cardinality) {
-            Cardinality.EXEC -> null
-            Cardinality.EXECROWS -> "Int"
-            Cardinality.MANY -> "List<$element>"
-            Cardinality.ONE -> if (useScalar) "${scalar.type.kotlin}?" else "$element?"
-            Cardinality.EXACTLYONE -> element
-            Cardinality.COPY -> error("COPY is emitted separately")
-        }
+        val returnType = returnType(query.cardinality, element)
 
         out.append(kdoc(query))
         val name = Naming.lowerCamel(query.name)
+        val arguments = params.joinToString(", ") { "${it.name}: ${it.kotlinType}" }
+        val plainFunction = "fun Connection.$name($arguments)"
         val function = if (mapped) {
             buildString {
                 append("fun <T : Any> Connection.$name(\n")
@@ -350,9 +357,7 @@ internal object CodeGenerator {
                 append(")")
             }
         } else {
-            "fun Connection.$name(" +
-                params.joinToString(", ") { "${it.name}: ${it.kotlinType}" } +
-                ")"
+            plainFunction
         }
 
         val binds = binds(analyzed, params, indent = 8) { it.name }
@@ -428,15 +433,38 @@ internal object CodeGenerator {
             }
         }
 
-        if (mapped) out.append(delegate(query, name, params, rowClass))
-        if (query.batch) out.append(batch(analyzed, params, constant))
+        val primarySignature = if (mapped) {
+            val rowReturnType = checkNotNull(returnType(query.cardinality, rowClass))
+            "$plainFunction: $rowReturnType".also {
+                out.append(delegate(name, params, rowClass, it, rowReturnType))
+            }
+        } else {
+            "$plainFunction: ${returnType ?: "Unit"}"
+        }
+        val batchSignature = if (query.batch) {
+            val elementType = params.singleOrNull()?.kotlinType ?: "${query.name}Params"
+            "fun Connection.${name}Batch(rows: Iterable<$elementType>): IntArray".also {
+                out.append(batch(analyzed, params, constant, it))
+            }
+        } else null
 
         val className = when {
             mapped -> rowClass
             query.batch && params.size > 1 -> query.name + "Params"
             else -> null
         }
-        return Model(out.toString(), imports, className)
+        val mapperSignature = if (mapped) "$function: $returnType" else null
+        val contract = KotlinQuery(params, columns, listOfNotNull(primarySignature, mapperSignature, batchSignature))
+        return Model(out.toString(), imports, className, contract)
+    }
+
+    private fun returnType(cardinality: Cardinality, element: String): String? = when (cardinality) {
+        Cardinality.EXEC -> null
+        Cardinality.EXECROWS -> "Int"
+        Cardinality.MANY -> "List<$element>"
+        Cardinality.ONE -> "$element?"
+        Cardinality.EXACTLYONE -> element
+        Cardinality.COPY -> error("COPY is emitted separately")
     }
 
     /**
@@ -445,19 +473,14 @@ internal object CodeGenerator {
      * example of the shape a hand-written class has to match.
      */
     private fun delegate(
-        query: ParsedQuery,
         name: String,
         params: List<Param>,
         rowClass: String,
+        signature: String,
+        returnType: String,
     ): String {
-        val returnType = when (query.cardinality) {
-            Cardinality.MANY -> "List<$rowClass>"
-            Cardinality.ONE -> "$rowClass?"
-            else -> rowClass
-        }
-        val signature = params.joinToString(", ") { "${it.name}: ${it.kotlinType}" }
         val arguments = (params.map { it.name } + "::$rowClass").joinToString(", ")
-        val header = "fun Connection.$name($signature): $returnType ="
+        val header = "$signature ="
         return buildString {
             append("\n/** Maps each row to [$rowClass]. */\n")
             if (header.length <= MAX_LINE) {
@@ -483,12 +506,10 @@ internal object CodeGenerator {
      * A second entry point that binds many rows through `addBatch`. Only for
      * statements with no result set, which is all JDBC batching supports.
      */
-    private fun batch(analyzed: AnalyzedQuery, params: List<Param>, constant: String): String {
+    private fun batch(analyzed: AnalyzedQuery, params: List<Param>, constant: String, signature: String): String {
         val query = analyzed.query
         val single = params.singleOrNull()
         val paramsClass = query.name + "Params"
-        val element = single?.kotlinType ?: paramsClass
-
         return buildString {
             if (single == null) {
                 append("\ndata class $paramsClass(\n")
@@ -496,7 +517,7 @@ internal object CodeGenerator {
                 append(")\n")
             }
             append("\n/** Batched form of [${Naming.lowerCamel(query.name)}]. */\n")
-            append("fun Connection.${Naming.lowerCamel(query.name)}Batch(rows: Iterable<$element>): IntArray =\n")
+            append("$signature =\n")
             append("    prepareStatement($constant).use { statement ->\n")
             append("        for (row in rows) {\n")
             append(binds(analyzed, params, indent = 12) { if (single != null) "row" else "row.${it.name}" })
@@ -538,6 +559,7 @@ internal object CodeGenerator {
         val rowClass = query.name + "Row"
         val constant = Naming.constantName(query.name)
         val function = Naming.lowerCamel(query.name)
+        val signature = "fun Connection.$function(rows: Iterable<$rowClass>): Long"
 
         val out = StringBuilder()
         out.append("data class $rowClass(\n")
@@ -546,7 +568,7 @@ internal object CodeGenerator {
         out.append(sqlConstant(constant, analyzed.jdbcSql))
         out.append("\n\n")
         out.append(kdoc(query))
-        out.append("fun Connection.$function(rows: Iterable<$rowClass>): Long {\n")
+        out.append("$signature {\n")
         out.append("    val copy = PGCopyOutputStream(unwrap(PGConnection::class.java), $constant)\n")
         out.append("    try {\n")
         out.append("        val out = copy.bufferedWriter()\n")
@@ -569,7 +591,7 @@ internal object CodeGenerator {
         out.append("    }\n")
         out.append("}\n")
 
-        return Model(out.toString(), imports, rowClass) to emptyList()
+        return Model(out.toString(), imports, rowClass, KotlinQuery(emptyList(), columns, listOf(signature))) to emptyList()
     }
 
     private fun binds(

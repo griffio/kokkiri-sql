@@ -4,6 +4,7 @@ import io.pgdescribe.core.EmbeddedPostgresServer
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.createDirectory
+import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.Test
@@ -75,6 +76,90 @@ class CliJsonTest {
         assertEquals(2, diagnostic.getValue("line").jsonPrimitive.int)
         assertEquals(8, diagnostic.getValue("column").jsonPrimitive.int)
         assertTrue("users.id" in diagnostic.getValue("hint").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `describe shows the generated contract and why join columns are nullable`() {
+        val root = project()
+        root.resolve("pgd.toml").writeText(
+            "package = \"example.queries\"\noutput = \"generated\"\nnullability = \"conservative\"\n[types]\nint8 = \"text\"\n",
+        )
+        root.resolve("migrations/V001__users.sql").writeText(
+            "CREATE TABLE users (id bigint NOT NULL, name text NOT NULL); CREATE TABLE teams (id int NOT NULL);",
+        )
+        val queryFile = root.resolve("queries/users.sql")
+        val sql = """
+            -- name: FindUsers :many
+            -- params: max_id?, wanted_name
+            -- notnull: id
+            SELECT u.id, t.id AS team_id
+            FROM users u LEFT JOIN teams t ON t.id = u.id
+            WHERE u.name = ${'$'}2::text AND (${'$'}1::bigint IS NULL OR u.id <= ${'$'}1::bigint);
+        """.trimIndent()
+        queryFile.writeText("$sql\n\n-- name: Broken :many\nSELECT missing FROM users;\n")
+        EmbeddedPostgresServer.start().use { server ->
+            val flags = arrayOf("--dir", root.toString(), "--url", server.urlFor("postgres"))
+            val json = run("describe", "FindUsers", *flags, "--format=json").report(0)
+            assertEquals(1, json.getValue("queriesChecked").jsonPrimitive.int)
+            assertEquals("conservative", json.string("nullability"))
+            assertTrue(json.string("postgresVersion").first().isDigit())
+            val query = json.getValue("description").jsonObject
+            assertEquals(queryFile.toString(), query.string("file"))
+            assertEquals(1, query.getValue("headerLine").jsonPrimitive.int)
+            assertEquals(4, query.getValue("sqlStartLine").jsonPrimitive.int)
+            assertEquals(":many", query.string("cardinality"))
+            assertEquals("example.queries", query.string("kotlinPackage"))
+            val params = query.getValue("parameters").jsonArray.map { it.jsonObject }
+            assertEquals(listOf("maxId", "wantedName"), params.map { it.string("kotlinName") })
+            assertEquals(listOf("int8", "text"), params.map { it.string("postgresType") })
+            assertEquals(listOf("String?", "String"), params.map { it.string("kotlinType") })
+            val columns = query.getValue("columns").jsonArray.map { it.jsonObject }
+            assertEquals(listOf("id", "team_id"), columns.map { it.string("label") })
+            assertEquals(listOf("int8", "int4"), columns.map { it.string("postgresType") })
+            assertEquals(listOf("String", "Int?"), columns.map { it.string("kotlinType") })
+            assertEquals(listOf(false, true), columns.map { it.getValue("nullable").jsonPrimitive.boolean })
+            assertEquals(
+                listOf("DIRECTIVE_OVERRIDE", "CONSERVATIVE_FALLBACK"),
+                columns.map { it.getValue("evidence").jsonObject.string("source") },
+            )
+
+            val text = run("describe", *flags, "FindUsers", "--quiet")
+            assertEquals(0, text.exitCode, text.stderr)
+            assertTrue("users.sql:1 (SQL starts on line 4)" in text.stdout)
+            assertTrue("LEFT JOIN" in text.stdout)
+            assertTrue("-- notnull" in text.stdout)
+            for (output in listOf("generated", "schema.md", "schema.json")) assertFalse(root.resolve(output).exists())
+
+            val broken = run("describe", "Broken", *flags, "--format=json").report(1, "validation")
+            val diagnostic = broken.getValue("diagnostics").jsonArray.single().jsonObject
+            assertEquals("PGD1001", diagnostic.string("code"))
+            assertEquals("42703", diagnostic.string("sqlState"))
+
+            queryFile.writeText(sql)
+            val generated = run("generate", *flags, "--no-schema", "--format=json").report(0)
+            val path = generated.getValue("written").jsonArray.single().jsonPrimitive.content
+            val kotlin = root.resolve("generated").resolve(path).readText()
+            val signatures = query.getValue("kotlinSignatures").jsonArray.map { it.jsonPrimitive.content }
+            assertEquals("fun Connection.findUsers(maxId: String?, wantedName: String): List<FindUsersRow>", signatures[0])
+            assertEquals(2, signatures.size)
+            for (signature in signatures) assertTrue(signature in kotlin, signature)
+        }
+    }
+
+    @Test
+    fun `describe diagnoses missing names ambiguous names and malformed selected headers`() {
+        val root = project()
+        root.resolve("queries/other.sql").writeText(
+            "-- name: FindUsers :many\nSELECT id FROM users;\n-- name: BadHeader :invalid\nSELECT 1;\n",
+        )
+        for ((name, code) in listOf("NoSuchQuery" to "PGD2006", "FindUsers" to "PGD2001", "BadHeader" to "PGD2003")) {
+            // Name resolution happens before trying to connect to PostgreSQL.
+            val report = run("describe", name, "--dir", root.toString(), "--url", "invalid", "--format=json")
+                .report(1, "validation")
+            val diagnostic = report.getValue("diagnostics").jsonArray.single().jsonObject
+            assertEquals(code, diagnostic.string("code"))
+            assertEquals(name, diagnostic.string("query"))
+        }
     }
 
     @Test
@@ -214,6 +299,8 @@ class CliJsonTest {
             arrayOf("--format", "json"),
             arrayOf("clean", "--format", "json"),
             arrayOf("compat", "--format", "json"),
+            arrayOf("describe", "--format", "json"),
+            arrayOf("describe", "FindUsers", "Extra", "--format", "json"),
             arrayOf("check", "--deployed-dir", ".", "--format", "json"),
             arrayOf("check", "--format", "json", "--format", "xml"),
         )

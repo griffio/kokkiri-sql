@@ -5,6 +5,7 @@ import io.pgdescribe.core.CheckRunner
 import io.pgdescribe.core.CleanRunner
 import io.pgdescribe.core.CodeGenConfig
 import io.pgdescribe.core.CompatibilityRunner
+import io.pgdescribe.core.DescribeRunner
 import io.pgdescribe.core.GenerateRunner
 import io.pgdescribe.core.PgdConfig
 import io.pgdescribe.core.SchemaRunner
@@ -21,6 +22,7 @@ pgd — verify PostgreSQL queries against your migrations, and generate Kotlin f
 
 Usage:
   pgd check [options]
+  pgd describe <name> [options]
   pgd compat --deployed-dir <path> [options]
   pgd generate [options]
   pgd schema [options]
@@ -40,7 +42,7 @@ Options:
   --quiet            Suppress progress messages on stderr
   -h, --help         Show this message
 
-check and generate:
+check, describe and generate:
   --package <name>   Package for generated code
 
 compat:
@@ -73,6 +75,7 @@ private class Options {
     var quiet: Boolean = false
     var queries: String? = null
     var deployedDir: String? = null
+    var queryName: String? = null
     var out: String? = null
     var packageName: String? = null
     var noSchema: Boolean = false
@@ -108,7 +111,7 @@ private class Options {
         }
 }
 
-private val COMMANDS = setOf("check", "compat", "generate", "schema", "clean")
+private val COMMANDS = setOf("check", "describe", "compat", "generate", "schema", "clean")
 private val PACKAGE = Regex("""^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$""")
 private val POSTGRES_LOGGER = Logger.getLogger("org.postgresql")
 
@@ -170,6 +173,9 @@ private fun parseOptions(args: Array<String>, command: String?): Options {
             "-h", "--help" -> options.help = true
             else -> if (arg.startsWith("--format=")) {
                 options.selectFormat(arg.substringAfter('='))
+            } else if (command == "describe" && !arg.startsWith('-')) {
+                if (options.queryName == null) options.queryName = arg
+                else options.reject("describe takes one query name.")
             } else {
                 options.reject("Unknown option '${arg.substringBefore('=')}'.")
             }
@@ -182,6 +188,7 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
     options.problem?.let { return output.badUsage(it) }
     if (options.help) return output.help()
     if (command == null) return output.badUsage("A command is required.")
+    if (command == "describe" && options.queryName.isNullOrBlank()) return output.badUsage("describe needs a query name.")
     if (command == "compat" && options.deployedDir == null) return output.badUsage("compat needs --deployed-dir.")
     if (command != "compat" && options.deployedDir != null) return output.badUsage("--deployed-dir is only used by compat.")
 
@@ -226,6 +233,9 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
 
     return when (command) {
         "check" -> output.checked(CheckRunner.run(checkConfig, codegen, options.log), root.parent)
+        "describe" -> output.described(
+            DescribeRunner.run(checkNotNull(options.queryName), checkConfig, codegen, options.log), root.parent,
+        )
         "schema" -> {
             val out = options.out?.let { Path.of(it).toAbsolutePath().normalize() } ?: root
             output.checked(SchemaRunner.run(checkConfig, out, options.log), root.parent)
