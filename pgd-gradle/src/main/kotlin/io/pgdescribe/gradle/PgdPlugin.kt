@@ -22,7 +22,7 @@ public class PgdPlugin : Plugin<Project> {
 
         val check = tasks.register("pgdCheck", PgdCheckTask::class.java) { task ->
             task.group = GROUP
-            task.description = "Verifies every query in the project against the migrations."
+            task.description = "Verifies every query against the migrations and validates Kotlin generation."
             task.wireInputs(project, extension)
             task.report.convention(layout.buildDirectory.file("reports/pgd/check.txt"))
         }
@@ -31,7 +31,6 @@ public class PgdPlugin : Plugin<Project> {
             task.group = GROUP
             task.description = "Verifies every query and generates Kotlin for it."
             task.wireInputs(project, extension)
-            task.packageName.set(extension.packageName)
             task.outputDirectory.set(extension.outputDirectory)
             task.schemaMarkdown.set(
                 extension.generateSchema.flatMap { on ->
@@ -93,6 +92,7 @@ public class PgdPlugin : Plugin<Project> {
         directory.set(extension.directory)
         reportRoot.set(project.layout.projectDirectory)
         url.set(extension.url)
+        packageName.set(extension.packageName)
         toolVersion.set(PGD_VERSION)
         analysisMode.set(SqlParsers.available()?.description ?: "conservative")
     }

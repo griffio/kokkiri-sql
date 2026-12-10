@@ -35,9 +35,11 @@ Options:
   --quiet            Suppress progress messages on stderr
   -h, --help         Show this message
 
+check and generate:
+  --package <name>   Package for generated code
+
 generate:
   --out <path>       Output directory for generated Kotlin
-  --package <name>   Package for generated code
   --no-schema        Do not write schema.md / schema.json
 
 schema:
@@ -152,12 +154,16 @@ public fun main(args: Array<String>) {
         existingUrl = options.url,
         nullability = fileConfig.nullability,
     )
+    val codegen = CodeGenConfig(options.packageName ?: fileConfig.packageName, fileConfig.typeAliases)
+    if (command != "schema" && !PACKAGE.matches(codegen.packageName)) {
+        fail("'${codegen.packageName}' is not a valid Kotlin package name")
+    }
 
     exitProcess(
         try {
             when (command) {
                 "check" -> {
-                    val report = CheckRunner.run(checkConfig, options.log)
+                    val report = CheckRunner.run(checkConfig, codegen, options.log)
                     emit(options, root, Reporters.toJson(report), Reporters.toText(report, root.parent))
                     if (report.ok) 0 else 1
                 }
@@ -170,11 +176,9 @@ public fun main(args: Array<String>) {
                 }
 
                 else -> {
-                    val packageName = options.packageName ?: fileConfig.packageName
-                    if (!PACKAGE.matches(packageName)) fail("'$packageName' is not a valid Kotlin package name")
                     val report = GenerateRunner.run(
                         config = checkConfig,
-                        codegen = CodeGenConfig(packageName, fileConfig.typeAliases),
+                        codegen = codegen,
                         // Flags are relative to the shell; pgd.toml paths are
                         // relative to pgd.toml, as config files usually are.
                         outputDir = options.out?.let { Path.of(it).toAbsolutePath().normalize() }

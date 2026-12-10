@@ -3,10 +3,10 @@ package io.pgdescribe.core
 import kotlinx.serialization.Serializable
 
 /**
- * Bumped whenever generated output could change. Build tools use it as a cache
- * key so upgrading pgd re-runs generation.
+ * Bumped when diagnostics or generated output could change. Build tools use it
+ * as a cache key so upgrading pgd re-runs the affected tasks.
  */
-public const val PGD_VERSION: String = "0.5.0"
+public const val PGD_VERSION: String = "0.5.1"
 
 @Serializable
 public enum class Severity { ERROR, WARNING }
@@ -74,6 +74,12 @@ public data class Diagnostic(
 
         /** Two Postgres enums, or two labels, collapse to the same Kotlin name. */
         public const val ENUM_COLLISION: String = "PGD4004"
+
+        /** Generated Kotlin declarations would have the same name. */
+        public const val KOTLIN_NAME_COLLISION: String = "PGD4005"
+
+        /** Two sources would write the same generated Kotlin file. */
+        public const val OUTPUT_PATH_COLLISION: String = "PGD4006"
 
         /** pgd.toml is unreadable or has a bad value. */
         public const val CONFIG_ERROR: String = "PGD5001"

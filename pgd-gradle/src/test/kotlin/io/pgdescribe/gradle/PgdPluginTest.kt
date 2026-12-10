@@ -93,6 +93,23 @@ class PgdPluginTest {
     }
 
     @Test
+    fun `check validates Kotlin generation and uses type aliases without writing generated files`() {
+        project(query = "-- name: Duration :many\n-- notnull: duration\nSELECT interval '1 day' AS duration;")
+        assertTrue("PGD4001" in runAndFail("pgdCheck").output)
+
+        File(root, "db/pgd.toml").writeText("[types]\ninterval = \"text\"\n")
+        assertEquals(TaskOutcome.SUCCESS, outcome(run("pgdCheck"), ":pgdCheck"))
+        assertFalse(File(root, "build/generated/pgd/kotlin").exists())
+        assertFalse(File(root, "db/schema.md").exists())
+        assertFalse(File(root, "db/schema.json").exists())
+
+        assertEquals(TaskOutcome.SUCCESS, outcome(run("pgdGenerate"), ":pgdGenerate"))
+        val generated = File(root, "build/generated/pgd/kotlin/test/db/Users.kt")
+        val code = generated.readText()
+        assertTrue("fun Connection.duration(): List<String>" in code, code)
+    }
+
+    @Test
     fun `a second run with nothing changed is up to date`() {
         project()
         run("pgdGenerate")

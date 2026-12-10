@@ -34,46 +34,17 @@ public object GenerateRunner {
         schemaDir: Path? = null,
         log: (String) -> Unit = {},
     ): GenerateReport {
-        val analysis = ProjectAnalyzer.analyze(config, log)
-        val diagnostics = analysis.diagnostics.toMutableList()
-
-        val files = mutableListOf<GeneratedFile>()
-        val extras = mutableListOf<Pair<Path, String>>()
-
-        if (analysis.ok) {
-            val registry = TypeRegistry(analysis.catalog, codegen.typeAliases)
-            analysis.analyzed
-                .groupBy { it.query.file }
-                .toSortedMap()
-                .forEach { (_, queries) ->
-                    val (file, problems) = CodeGenerator.generate(queries, codegen, registry)
-                    diagnostics += problems
-                    file?.let { files += it }
-                }
-
-            CodeGenerator.generateEnums(registry.usedEnums, codegen)?.let { files += it }
-            if (analysis.analyzed.any { it.query.cardinality.isCopy }) {
-                files += CodeGenerator.generateCopySupport(codegen)
-            }
-            diagnostics += registry.enumProblems.map { problem ->
-                Diagnostic(
-                    severity = Severity.ERROR,
-                    code = Diagnostic.ENUM_COLLISION,
-                    file = config.migrationsDir.toString(),
-                    line = 1,
-                    message = problem,
-                    hint = "Rename the type or label, or map it to text in pgd.toml under [types].",
-                )
-            }
-
-            if (schemaDir != null) {
-                extras += schemaDir.resolve("schema.md") to SchemaWriter.toMarkdown(analysis.catalog)
-                extras += schemaDir.resolve("schema.json") to SchemaWriter.toJson(analysis.catalog)
-            }
+        val (analysis, files) = planGeneration(config, codegen, log)
+        val extras = if (analysis.ok && schemaDir != null) {
+            listOf(
+                schemaDir.resolve("schema.md") to SchemaWriter.toMarkdown(analysis.catalog),
+                schemaDir.resolve("schema.json") to SchemaWriter.toJson(analysis.catalog),
+            )
+        } else {
+            emptyList()
         }
 
-        val ok = diagnostics.none { it.severity == Severity.ERROR }
-        if (ok) {
+        if (analysis.ok) {
             for (file in files) {
                 val target = outputDir.resolve(file.relativePath)
                 target.createParentDirectories()
@@ -90,14 +61,38 @@ public object GenerateRunner {
         }
 
         return GenerateReport(
-            ok = ok,
+            ok = analysis.ok,
             migrationsApplied = analysis.migrationsApplied,
             queriesChecked = analysis.queriesParsed,
-            written = if (ok) files.map { it.relativePath } + extras.map { it.first.fileName.toString() } else emptyList(),
-            diagnostics = diagnostics.sortedWith(compareBy({ it.file }, { it.line }, { it.code })),
+            written = if (analysis.ok) files.map { it.relativePath } + extras.map { it.first.fileName.toString() } else emptyList(),
+            diagnostics = analysis.diagnostics,
             nullability = analysis.nullability,
         )
     }
+}
+
+internal data class GenerationPlan(val analysis: ProjectAnalysis, val files: List<GeneratedFile>)
+
+/** Build the same Kotlin in memory for both commands before writing any files. */
+internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, log: (String) -> Unit): GenerationPlan {
+    val analysis = ProjectAnalyzer.analyze(config, log)
+    if (!analysis.ok) return GenerationPlan(analysis, emptyList())
+
+    val registry = TypeRegistry(analysis.catalog, codegen.typeAliases)
+    val (files, problems) = CodeGenerator.generate(analysis.analyzed, codegen, registry)
+    val enumProblems = registry.enumProblems.map { problem ->
+        Diagnostic(
+            severity = Severity.ERROR,
+            code = Diagnostic.ENUM_COLLISION,
+            file = config.migrationsDir.toString(),
+            line = 1,
+            message = problem,
+            hint = "Rename the type or label, or map it to text in pgd.toml under [types].",
+        )
+    }
+    val diagnostics = (analysis.diagnostics + problems + enumProblems)
+        .sortedWith(compareBy({ it.file }, { it.line }, { it.code }))
+    return GenerationPlan(analysis.copy(diagnostics = diagnostics), files)
 }
 
 /** A written path, relative to the working directory when it is underneath it. */

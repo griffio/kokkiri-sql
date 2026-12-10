@@ -107,10 +107,27 @@ public object ProjectAnalyzer {
         }
 
         val queries = mutableListOf<ParsedQuery>()
+        val names = mutableMapOf<String, ParsedQuery>()
         for (file in queryFiles) {
             val parsed = QueryParser.parseFile(file)
-            queries += parsed.queries
             diagnostics += parsed.diagnostics
+            for (query in parsed.queries) {
+                val first = names.putIfAbsent(query.name, query)
+                if (first == null) {
+                    queries += query
+                } else {
+                    diagnostics += Diagnostic(
+                        severity = Severity.ERROR,
+                        code = Diagnostic.DUPLICATE_QUERY_NAME,
+                        file = query.file.toString(),
+                        line = query.headerLine,
+                        query = query.name,
+                        message = "Duplicate query name '${query.name}'.",
+                        detail = "First declared at ${first.file}:${first.headerLine}.",
+                        hint = "Query names must be unique across all SQL files. Rename one of them.",
+                    )
+                }
+            }
         }
 
         val parser = when (config.nullability) {
@@ -198,8 +215,11 @@ public object ProjectAnalyzer {
     }
 }
 
-/** `pgd check`: verify only, emit nothing. */
+/** `pgd check`: validate the SQL and generated Kotlin, without writing outputs. */
 public object CheckRunner {
     public fun run(config: CheckConfig, log: (String) -> Unit = {}): CheckReport =
-        ProjectAnalyzer.analyze(config, log).toReport()
+        run(config, CodeGenConfig(), log)
+
+    public fun run(config: CheckConfig, codegen: CodeGenConfig, log: (String) -> Unit = {}): CheckReport =
+        planGeneration(config, codegen, log).analysis.toReport()
 }

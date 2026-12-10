@@ -1,5 +1,6 @@
 package io.pgdescribe.core
 
+import java.nio.file.Path
 import kotlin.io.path.nameWithoutExtension
 
 public data class GeneratedFile(
@@ -48,18 +49,101 @@ internal object CodeGenerator {
         queries: List<AnalyzedQuery>,
         config: CodeGenConfig,
         registry: TypeRegistry,
-    ): Pair<GeneratedFile?, List<Diagnostic>> {
+    ): Pair<List<GeneratedFile>, List<Diagnostic>> {
+        val files = mutableListOf<GeneratedFile>()
         val diagnostics = mutableListOf<Diagnostic>()
-        val source = queries.first().query.file
-        val models = queries.mapNotNull { analyzed ->
-            val (model, problems) = modelOf(analyzed, registry)
-            diagnostics += problems
-            model
-        }
-        if (models.isEmpty() || diagnostics.any { it.severity == Severity.ERROR }) {
-            return null to diagnostics
+        val functions = mutableMapOf<String, ParsedQuery>()
+        val outputs = mutableMapOf<String, ParsedQuery>()
+        val classes = mutableMapOf<String, ParsedQuery>()
+
+        fun addSupportFile(file: GeneratedFile, reason: String) {
+            outputs[file.relativePath]?.let { query ->
+                diagnostics += collision(
+                    query,
+                    Diagnostic.OUTPUT_PATH_COLLISION,
+                    "Generated path '${file.relativePath}' is also used by $reason.",
+                    hint = "Rename the SQL file to give it a distinct generated filename.",
+                )
+            }
+            files += file
         }
 
+        for ((source, statements) in queries.groupBy { it.query.file }.toSortedMap()) {
+            val firstQuery = statements.first().query
+            val path = kotlinPath(config, Naming.fileNameFor(source.nameWithoutExtension))
+            outputs.putIfAbsent(path, firstQuery)?.let { first ->
+                diagnostics += collision(
+                    firstQuery,
+                    Diagnostic.OUTPUT_PATH_COLLISION,
+                    "Both SQL files generate '$path'.",
+                    first,
+                    hint = "Rename one SQL file to give it a distinct generated filename.",
+                )
+            }
+
+            val constants = mutableMapOf<String, ParsedQuery>()
+            val models = statements.mapNotNull { analyzed ->
+                val query = analyzed.query
+                val function = Naming.lowerCamel(query.name)
+                val functionNames = if (query.batch) listOf(function, "${function}Batch") else listOf(function)
+                for (name in functionNames) {
+                    functions.putIfAbsent(name, query)?.let { first ->
+                        diagnostics += collision(
+                            query, Diagnostic.KOTLIN_NAME_COLLISION,
+                            "Both queries generate a Kotlin function named '$name'.", first,
+                        )
+                    }
+                }
+                val constant = Naming.constantName(query.name)
+                constants.putIfAbsent(constant, query)?.let { first ->
+                    diagnostics += collision(
+                        query, Diagnostic.KOTLIN_NAME_COLLISION,
+                        "Both queries generate a Kotlin SQL constant named '$constant' in '$path'.", first,
+                    )
+                }
+
+                val (model, problems) = modelOf(analyzed, registry)
+                diagnostics += problems
+                model?.className?.let { classes[it] = query }
+                model
+            }
+            if (models.isNotEmpty()) files += generateFile(source, path, models, config)
+        }
+
+        for (enum in registry.usedEnums) {
+            classes[enum.kotlin]?.let { query ->
+                diagnostics += collision(
+                    query, Diagnostic.KOTLIN_NAME_COLLISION,
+                    "The query and PostgreSQL enum '${enum.postgresName}' both generate Kotlin class '${enum.kotlin}'.",
+                    hint = "Rename the query or map the enum in pgd.toml under [types].",
+                )
+            }
+        }
+        generateEnums(registry.usedEnums, config)?.let { addSupportFile(it, "the generated enum definitions") }
+        if (queries.any { it.query.cardinality.isCopy }) {
+            addSupportFile(generateCopySupport(config), "the generated COPY support")
+        }
+        return files to diagnostics
+    }
+
+    private fun collision(
+        query: ParsedQuery,
+        code: String,
+        message: String,
+        first: ParsedQuery? = null,
+        hint: String = "Rename one query so its generated Kotlin name is distinct.",
+    ): Diagnostic = Diagnostic(
+        severity = Severity.ERROR,
+        code = code,
+        file = query.file.toString(),
+        line = query.headerLine,
+        query = query.name,
+        message = message,
+        detail = first?.let { "Conflicts with '${it.name}' at ${it.file}:${it.headerLine}." },
+        hint = hint,
+    )
+
+    private fun generateFile(source: Path, path: String, models: List<Model>, config: CodeGenConfig): GeneratedFile {
         val imports = sortedSetOf("java.sql.Connection")
         models.forEach { imports += it.imports }
 
@@ -74,19 +158,18 @@ internal object CodeGenerator {
             out.append(model.text)
         }
 
-        val directory = config.packageName.replace('.', '/')
-        return GeneratedFile(
-            relativePath = "$directory/${Naming.fileNameFor(source.nameWithoutExtension)}",
-            contents = out.toString(),
-        ) to diagnostics
+        return GeneratedFile(path, out.toString())
     }
+
+    private fun kotlinPath(config: CodeGenConfig, fileName: String): String =
+        "${config.packageName.replace('.', '/')}/$fileName"
 
     /**
      * The COPY text encoder, emitted once per package when any `:copy` query
      * exists. A generated helper rather than a runtime library, so the promise
      * of no pgd dependency at runtime still holds.
      */
-    fun generateCopySupport(config: CodeGenConfig): GeneratedFile {
+    private fun generateCopySupport(config: CodeGenConfig): GeneratedFile {
         val body = """
             |// Generated by pgd. Do not edit.
             |package ${config.packageName}
@@ -110,11 +193,11 @@ internal object CodeGenerator {
             |}
             |
         """.trimMargin()
-        return GeneratedFile("${config.packageName.replace('.', '/')}/PgdCopy.kt", body)
+        return GeneratedFile(kotlinPath(config, "PgdCopy.kt"), body)
     }
 
     /** One file holding every enum the generated queries actually reference. */
-    fun generateEnums(enums: List<EnumType>, config: CodeGenConfig): GeneratedFile? {
+    private fun generateEnums(enums: List<EnumType>, config: CodeGenConfig): GeneratedFile? {
         if (enums.isEmpty()) return null
         val out = StringBuilder()
         out.append("// Generated by pgd. Do not edit.\n")
@@ -133,11 +216,10 @@ internal object CodeGenerator {
             out.append("    }\n")
             out.append("}\n")
         }
-        val directory = config.packageName.replace('.', '/')
-        return GeneratedFile("$directory/Enums.kt", out.toString())
+        return GeneratedFile(kotlinPath(config, "Enums.kt"), out.toString())
     }
 
-    private class Model(val text: String, val imports: Set<String>)
+    private class Model(val text: String, val imports: Set<String>, val className: String?)
 
     private fun modelOf(analyzed: AnalyzedQuery, registry: TypeRegistry): Pair<Model?, List<Diagnostic>> {
         val query = analyzed.query
@@ -349,7 +431,12 @@ internal object CodeGenerator {
         if (mapped) out.append(delegate(query, name, params, rowClass))
         if (query.batch) out.append(batch(analyzed, params, constant))
 
-        return Model(out.toString(), imports)
+        val className = when {
+            mapped -> rowClass
+            query.batch && params.size > 1 -> query.name + "Params"
+            else -> null
+        }
+        return Model(out.toString(), imports, className)
     }
 
     /**
@@ -482,7 +569,7 @@ internal object CodeGenerator {
         out.append("    }\n")
         out.append("}\n")
 
-        return Model(out.toString(), imports) to emptyList()
+        return Model(out.toString(), imports, rowClass) to emptyList()
     }
 
     private fun binds(

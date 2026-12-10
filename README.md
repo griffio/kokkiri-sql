@@ -36,9 +36,10 @@ still an open decision — see [docs/PLAN.md](docs/PLAN.md) §17.
   to the typed function signatures. The agent can see what a query does and
   how to call it without reconstructing the migration history.
 - **The CLI gives agents and CI the same feedback.** `pgd check` asks real
-  PostgreSQL to describe the queries against the migrations without writing
-  project files. Diagnostics point to the SQL source, carry stable codes, and
-  include hints when available. `pgd generate` turns the checked queries into
+  PostgreSQL to describe the queries against the migrations, then validates
+  Kotlin generation without writing project files. Diagnostics point to the
+  SQL source, carry stable codes, and include hints when available.
+  `pgd generate` turns the checked queries into
   Kotlin signatures and handles the JDBC bindings and row mapping. Gradle
   brings the same analysis into the build, where the Kotlin compiler checks
   the call sites against the generated signatures.
@@ -127,6 +128,12 @@ statement, so it is never sent to Postgres, and a directive written after it is
 still read.
 
 ## What check reports
+
+`check` and `generate` report the same SQL and Kotlin generation errors for
+the same configuration, including `[types]` aliases in `pgd.toml`. Query names
+and their generated Kotlin function names must be unique across the project.
+SQL filenames must also produce distinct Kotlin paths, including when the
+project generates `Enums.kt` or `PgdCopy.kt`.
 
 ```
 db/queries/users.sql:4:8: error [PGD1001] FindActiveUsers: column u.emial does not exist
@@ -434,7 +441,8 @@ pgd {
 
 `pgdGenerate` writes Kotlin into `build/generated/pgd/kotlin` and adds it to the
 main Kotlin source set, so `compileKotlin` just works. `pgdCheck` verifies
-without generating and is wired into the lifecycle `check` task.
+the SQL and Kotlin generation without writing Kotlin or schema files. The
+lifecycle `check` task runs `pgdCheck`.
 
 Both tasks are `@CacheableTask` and properly incremental: they re-run when a
 migration, a query or `pgd.toml` changes, and not when anything else in the

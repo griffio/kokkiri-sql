@@ -5,6 +5,7 @@ import java.nio.file.Path
 import java.sql.DriverManager
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
+import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -38,11 +39,133 @@ class CheckRunnerTest {
     @Test
     fun `the bundled example checks clean`() {
         val example = findExampleDb()
-        val report = CheckRunner.run(CheckConfig.forRoot(example, TestPostgres.url))
+        val (settings, problems) = PgdConfig.load(example)
+        assertTrue(problems.isEmpty(), Reporters.toText(problems))
+        val config = CheckConfig.forRoot(example, TestPostgres.url).copy(nullability = settings.nullability)
+        val report = CheckRunner.run(config, CodeGenConfig(settings.packageName, settings.typeAliases))
         assertTrue(report.ok, Reporters.toText(report))
         assertEquals(0, report.errorCount, Reporters.toText(report))
         assertEquals(4, report.migrationsApplied)
         assertEquals(13, report.queriesChecked)
+    }
+
+    @Test
+    fun `check and generate report the same Kotlin mapping and naming errors`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("users.sql").writeText(
+                """
+                -- name: IntervalValue :many
+                SELECT interval '1 day' AS duration;
+
+                -- name: FindUsers :many
+                -- params: user_id, userId
+                SELECT id AS user_id, id AS "userId" FROM users
+                WHERE id = $1::bigint OR id = $2::bigint;
+                """.trimIndent(),
+            )
+        }
+
+        assertEquals(
+            listOf(Diagnostic.UNMAPPED_TYPE, Diagnostic.DUPLICATE_COLUMN_LABEL, Diagnostic.DUPLICATE_PARAM_NAME),
+            checkGenerationFailure(config).map { it.code },
+        )
+    }
+
+    @Test
+    fun `check uses configured aliases and leaves existing outputs intact`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("durations.sql").writeText(
+                "-- name: IntervalValue :many\nSELECT interval '1 day' AS duration;",
+            )
+        }
+        val root = config.queriesDir.parent
+        val out = root.resolve("kotlin")
+        val codegen = CodeGenConfig("test.db", mapOf("interval" to "text"))
+        val generated = GenerateRunner.run(config, codegen, out, root)
+        assertTrue(generated.ok, Reporters.toText(generated))
+        val outputs = generated.written.map { relative ->
+            if (relative.endsWith(".kt")) out.resolve(relative) else root.resolve(relative)
+        }
+        assertEquals(3, outputs.size)
+        val before = outputs.associateWith { it.readText() }
+
+        val checked = CheckRunner.run(config, codegen)
+        assertTrue(checked.ok, Reporters.toText(checked))
+        assertEquals(generated.diagnostics, checked.diagnostics)
+        assertEquals(before, outputs.associateWith { it.readText() })
+    }
+
+    @Test
+    fun `duplicate query names across files report both declarations`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("a.sql").writeText("-- name: FindUsers :many\nSELECT id FROM users;")
+            queries.resolve("b.sql").writeText("\n-- name: FindUsers :many\nSELECT email FROM users;")
+        }
+
+        val diagnostic = checkGenerationFailure(config).single()
+        assertEquals(Diagnostic.DUPLICATE_QUERY_NAME, diagnostic.code)
+        assertEquals(config.queriesDir.resolve("b.sql").toString(), diagnostic.file)
+        assertEquals(2, diagnostic.line)
+        assertTrue("${config.queriesDir.resolve("a.sql")}:1" in diagnostic.detail.orEmpty())
+    }
+
+    @Test
+    fun `query names that normalize to the same Kotlin name are rejected`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("a.sql").writeText("-- name: Find_Users :many\nSELECT id FROM users;")
+            queries.resolve("b.sql").writeText("-- name: FindUsers :many\nSELECT id FROM users;")
+        }
+
+        val diagnostic = checkGenerationFailure(config).single()
+        assertEquals(Diagnostic.KOTLIN_NAME_COLLISION, diagnostic.code)
+        assertEquals("FindUsers", diagnostic.query)
+        assertTrue("findUsers" in diagnostic.message)
+        assertTrue("${config.queriesDir.resolve("a.sql")}:1" in diagnostic.detail.orEmpty())
+    }
+
+    @Test
+    fun `colliding SQL filenames and generated support paths are rejected before writing`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            migrations.resolve("V002__mood.sql").writeText("CREATE TYPE mood AS ENUM ('happy');")
+            queries.resolve("a").createDirectories().resolve("user_id.sql")
+                .writeText("-- name: FindUsers :many\nSELECT id FROM users;")
+            queries.resolve("b").createDirectories().resolve("user-id.sql")
+                .writeText("-- name: FindEmails :many\nSELECT email FROM users;")
+            queries.resolve("enums.sql").writeText("-- name: Moods :many\nSELECT 'happy'::mood AS mood;")
+            queries.resolve("pgd_copy.sql").writeText("-- name: BulkLoad :copy\nCOPY users (email) FROM STDIN;")
+        }
+
+        val diagnostics = checkGenerationFailure(config)
+        assertEquals(List(3) { Diagnostic.OUTPUT_PATH_COLLISION }, diagnostics.map { it.code })
+        assertTrue("db/UserId.kt" in diagnostics[0].message)
+        assertTrue("${config.queriesDir.resolve("a/user_id.sql")}:1" in diagnostics[0].detail.orEmpty())
+        assertTrue("db/Enums.kt" in diagnostics[1].message)
+        assertTrue("db/PgdCopy.kt" in diagnostics[2].message)
+    }
+
+    private fun checkGenerationFailure(config: CheckConfig): List<Diagnostic> {
+        val root = config.queriesDir.parent
+        val out = root.resolve("kotlin")
+        val codegen = CodeGenConfig()
+        val checked = CheckRunner.run(config, codegen)
+        assertFalse(checked.ok, Reporters.toText(checked))
+        assertFalse(out.exists())
+        assertFalse(root.resolve("schema.md").exists())
+        assertFalse(root.resolve("schema.json").exists())
+
+        val generated = GenerateRunner.run(config, codegen, out, root)
+        assertFalse(generated.ok, Reporters.toText(generated))
+        assertEquals(checked.diagnostics, generated.diagnostics)
+        assertTrue(generated.written.isEmpty())
+        assertFalse(out.exists())
+        assertFalse(root.resolve("schema.md").exists())
+        assertFalse(root.resolve("schema.json").exists())
+        return checked.diagnostics
     }
 
     @Test

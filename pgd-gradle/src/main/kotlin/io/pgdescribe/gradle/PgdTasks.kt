@@ -76,15 +76,19 @@ public abstract class PgdTask : DefaultTask() {
     @get:Input
     public abstract val analysisMode: Property<String>
 
-    protected fun checkConfig(): CheckConfig {
-        val config = fileConfig()
-        return CheckConfig(
-            migrationsDir = directory.get().asFile.toPath().resolve(config.migrations),
-            queriesDir = directory.get().asFile.toPath().resolve(config.queries),
-            existingUrl = url.orNull ?: System.getenv("PGD_URL"),
-            nullability = config.nullability,
-        )
-    }
+    @get:Input
+    @get:Optional
+    public abstract val packageName: Property<String>
+
+    protected fun checkConfig(config: PgdConfig): CheckConfig = CheckConfig(
+        migrationsDir = directory.get().asFile.toPath().resolve(config.migrations),
+        queriesDir = directory.get().asFile.toPath().resolve(config.queries),
+        existingUrl = url.orNull ?: System.getenv("PGD_URL"),
+        nullability = config.nullability,
+    )
+
+    protected fun codegenConfig(config: PgdConfig): CodeGenConfig =
+        CodeGenConfig(packageName.orNull ?: config.packageName, config.typeAliases)
 
     protected fun fileConfig(): PgdConfig {
         val (config, problems) = PgdConfig.load(directory.get().asFile.toPath())
@@ -98,7 +102,7 @@ public abstract class PgdTask : DefaultTask() {
     protected fun projectPath(): Path = reportRoot.get().asFile.toPath()
 }
 
-/** Verifies every query against the migrations. Emits nothing but a report. */
+/** Verifies the SQL and generated Kotlin. Emits nothing but a report. */
 @CacheableTask
 public abstract class PgdCheckTask : PgdTask() {
 
@@ -107,7 +111,8 @@ public abstract class PgdCheckTask : PgdTask() {
 
     @TaskAction
     public fun run() {
-        val result = CheckRunner.run(checkConfig()) { logger.info(it) }
+        val config = fileConfig()
+        val result = CheckRunner.run(checkConfig(config), codegenConfig(config)) { logger.info(it) }
         val text = Reporters.toText(result, projectPath())
         report.get().asFile.also { it.parentFile.mkdirs() }.writeText(text)
         if (!result.ok) {
@@ -121,10 +126,6 @@ public abstract class PgdCheckTask : PgdTask() {
 /** Verifies, then writes Kotlin and the schema snapshot. */
 @CacheableTask
 public abstract class PgdGenerateTask : PgdTask() {
-
-    @get:Input
-    @get:Optional
-    public abstract val packageName: Property<String>
 
     @get:OutputDirectory
     public abstract val outputDirectory: DirectoryProperty
@@ -146,8 +147,8 @@ public abstract class PgdGenerateTask : PgdTask() {
         output.mkdirs()
 
         val result = GenerateRunner.run(
-            config = checkConfig(),
-            codegen = CodeGenConfig(packageName.orNull ?: config.packageName, config.typeAliases),
+            config = checkConfig(config),
+            codegen = codegenConfig(config),
             outputDir = output.toPath(),
             schemaDir = schemaMarkdown.orNull?.asFile?.parentFile?.toPath(),
         ) { logger.info(it) }
