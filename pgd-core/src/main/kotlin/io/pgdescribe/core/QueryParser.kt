@@ -64,6 +64,7 @@ public data class ParsedQuery(
     val file: Path,
     val headerLine: Int,
     val sqlStartLine: Int,
+    val predicates: List<ParsedPredicate> = emptyList(),
 )
 
 public data class QueryParseResult(
@@ -97,6 +98,8 @@ public object QueryParser {
     private val IDENTIFIER = Regex("""^[A-Za-z_][A-Za-z0-9_]*$""")
     private val WHITESPACE = Regex("""\s+""")
     private val COMMENT = Regex("""^\s*--\s?(.*)$""")
+    private val PREDICATE = Regex("""^\s*--\s*predicate\s*:\s*(.*)$""")
+    private val PREDICATE_BODY = Regex("""^([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*=\s*(\S.*)$""")
 
     public fun parseFile(file: Path): QueryParseResult = parse(file.readText(), file)
 
@@ -173,8 +176,14 @@ public object QueryParser {
                 file = file,
                 headerLine = header.line,
                 sqlStartLine = kept.first().index + 1,
+                predicates = header.predicates.toList(),
             )
             diagnostics += checkParams(query)
+            for (predicate in query.predicates) {
+                val subject = "Predicate '${predicate.name}'"
+                val used = SqlRewriter.toJdbc(predicate.sql).distinct
+                diagnostics += checkParameterRun(query, subject, predicate.line, used, predicate.paramNames)
+            }
             queries += query
         }
 
@@ -196,6 +205,19 @@ public object QueryParser {
 
             val current = pending
             if (current != null && !current.bodyStarted) {
+                val predicate = PREDICATE.matchEntire(raw)
+                if (predicate != null) {
+                    parsePredicate(predicate.groupValues[1], lineNo)?.let(current.predicates::add) ?: error(
+                        lineNo,
+                        Diagnostic.FILTER_FORM,
+                        "Invalid predicate declaration.",
+                        "Write `-- predicate: byAuthor(authorId) = b.author_id = $1`.",
+                        current.name,
+                    )
+                    commentRun.clear()
+                    continue
+                }
+
                 val flag = FLAG.matchEntire(raw)
                 if (flag != null) {
                     if (flag.groupValues[1] == "batch") current.batch = true
@@ -359,44 +381,71 @@ public object QueryParser {
             )
         }
 
+        diagnostics += checkParameterRun(
+            query, "Query '${query.name}'", query.headerLine, used, query.paramNames.takeIf { it.isNotEmpty() },
+        )
+        return diagnostics
+    }
+
+    private fun checkParameterRun(
+        query: ParsedQuery,
+        subject: String,
+        line: Int,
+        used: List<Int>,
+        names: List<String>?,
+    ): List<Diagnostic> = buildList {
         fun error(code: String, message: String, hint: String) {
-            diagnostics += Diagnostic(
+            add(Diagnostic(
                 severity = Severity.ERROR,
                 code = code,
                 file = query.file.toString(),
-                line = query.headerLine,
+                line = line,
                 query = query.name,
                 message = message,
                 hint = hint,
-            )
+            ))
         }
 
-        val missing = (1..highest).filterNot { it in used }
-        if (missing.isNotEmpty()) {
+        val highest = used.lastOrNull() ?: 0
+        val gap = used.withIndex().firstOrNull { (index, number) -> number != index + 1 }
+        if (gap != null) {
+            val message = if (gap.value == 0) {
+                "$subject uses \$0."
+            } else {
+                "$subject uses \$$highest but never uses \$${gap.index + 1}."
+            }
             error(
                 Diagnostic.PARAM_GAP,
-                "Query '${query.name}' uses \$$highest but never uses " +
-                    missing.joinToString(", ") { "\$$it" } + ".",
-                "Postgres requires placeholders to run \$1..\$$highest with no gaps. " +
-                    "Renumber them, or use the missing one.",
+                message,
+                if (gap.value == 0) "Start placeholder numbering at \$1." else
+                    "Postgres requires placeholders to run \$1..\$$highest with no gaps. " +
+                        "Renumber them, or use the missing one.",
             )
         }
 
-        if (query.paramNames.isNotEmpty() && query.paramNames.size != highest) {
+        if (names != null && names.size != highest) {
+            val declaration = if (line == query.headerLine) "the `-- params:` line" else "the predicate's parameter list"
             error(
                 Diagnostic.PARAM_NAME_ARITY,
-                "Query '${query.name}' declares ${query.paramNames.size} parameter name(s) " +
+                "$subject declares ${names.size} parameter name(s) " +
                     "but uses $highest placeholder(s).",
-                if (highest > query.paramNames.size) {
-                    "Add ${highest - query.paramNames.size} more name(s) to the `-- params:` line, " +
-                        "in \$1..\$$highest order."
+                if (highest > names.size) {
+                    "Add ${highest - names.size} more name(s) to $declaration, in \$1..\$$highest order."
                 } else {
-                    "Remove the extra name(s) from the `-- params:` line."
+                    "Remove the extra name(s) from $declaration."
                 },
             )
         }
+    }
 
-        return diagnostics
+    private fun parsePredicate(declaration: String, line: Int): ParsedPredicate? {
+        val match = PREDICATE_BODY.matchEntire(declaration.trim()) ?: return null
+        val (name, names, sql) = match.destructured
+        val parameters = if (names.isBlank()) emptyList() else names.split(',').map { it.trim() }
+        val paramNames = parameters.map { it.removeSuffix("?").trimEnd() }
+        if (paramNames.any { !IDENTIFIER.matches(it) }) return null
+        val nullable = parameters.zip(paramNames).filter { (raw, _) -> raw.endsWith("?") }.map { it.second }.toSet()
+        return ParsedPredicate(name, sql, paramNames, nullable, line)
     }
 
     private class Header(
@@ -407,6 +456,7 @@ public object QueryParser {
         var paramNames: List<String> = emptyList()
         var nullableParams: Set<String> = emptySet()
         val doc: MutableList<String> = mutableListOf()
+        val predicates: MutableList<ParsedPredicate> = mutableListOf()
         var nullable: Set<String> = emptySet()
         var notNull: Set<String> = emptySet()
         var batch: Boolean = false

@@ -114,7 +114,14 @@ internal object CodeGenerator {
                 val (model, problems) = modelOf(analyzed, registry)
                 diagnostics += problems
                 if (model != null) {
-                    model.className?.let { classes[it] = query }
+                    for (className in model.classNames) {
+                        classes.putIfAbsent(className, query)?.let { first ->
+                            diagnostics += collision(
+                                query, Diagnostic.KOTLIN_NAME_COLLISION,
+                                "Both queries generate a Kotlin class named '$className'.", first,
+                            )
+                        }
+                    }
                     contracts[query.name] = model.contract
                 }
                 model
@@ -231,24 +238,31 @@ internal object CodeGenerator {
         return GeneratedFile(kotlinPath(config, "Enums.kt"), out.toString())
     }
 
-    private class Model(val text: String, val imports: Set<String>, val className: String?, val contract: KotlinQuery)
+    private class Model(val text: String, val imports: Set<String>, val classNames: List<String>, val contract: KotlinQuery)
 
     private fun modelOf(analyzed: AnalyzedQuery, registry: TypeRegistry): Pair<Model?, List<Diagnostic>> {
         val query = analyzed.query
         val diagnostics = mutableListOf<Diagnostic>()
 
-        val params = analyzed.params.map { info ->
-            val type = registry.resolve(info.typeName)
-            if (type == null) {
-                diagnostics += TypeMapper.unmapped(info.typeName, query, "parameter \$${info.index}")
-                return@map null
+        val params = resolveParams(analyzed.params, query, registry, diagnostics)
+        val filter = analyzed.filter?.let { filter ->
+            val predicates = filter.predicates.map { predicate ->
+                val name = Naming.propertyName(predicate.predicate.name)
+                if (name in setOf("equals", "hashCode", "toString")) {
+                    diagnostics += collision(
+                        query, Diagnostic.KOTLIN_NAME_COLLISION,
+                        "Predicate factory '$name' conflicts with a Kotlin member.",
+                        hint = "Rename the predicate.",
+                    ).copy(line = predicate.predicate.line)
+                }
+                val resolved = resolveParams(predicate.params, query, registry, diagnostics, predicate.predicate)
+                KotlinPredicate(predicate, name, resolved)
             }
-            Param(
-                name = Naming.escape(Naming.lowerCamel(info.name ?: "param${info.index}")),
-                type = type,
-                index = info.index,
-                nullable = info.nullable,
-            )
+            diagnostics += duplicates(predicates.map { it.factory }) { name ->
+                collision(query, Diagnostic.KOTLIN_NAME_COLLISION, "Two predicates generate a factory named '$name'.",
+                    hint = "Give each predicate a distinct name.")
+            }
+            FilterModel(filter, Naming.upperCamel(query.name) + "Filter", freeName("filter", params), predicates)
         }
 
         val columns = analyzed.columns.map { info ->
@@ -265,17 +279,6 @@ internal object CodeGenerator {
             )
         }
 
-        diagnostics += duplicates(params.filterNotNull().map { it.name }) { name ->
-            Diagnostic(
-                severity = Severity.ERROR,
-                code = Diagnostic.DUPLICATE_PARAM_NAME,
-                file = query.file.toString(),
-                line = query.headerLine,
-                query = query.name,
-                message = "Query '${query.name}' has two parameters named '$name'.",
-                hint = "Give each name on the `-- params:` line a distinct value.",
-            )
-        }
         diagnostics += duplicates(columns.filterNotNull().map { it.property }) { name ->
             Diagnostic(
                 severity = Severity.ERROR,
@@ -291,17 +294,65 @@ internal object CodeGenerator {
         if (diagnostics.isNotEmpty()) return null to diagnostics
         val resolvedColumns = columns.filterNotNull()
         if (query.cardinality.isCopy) return emitCopy(analyzed, resolvedColumns)
-        return emit(analyzed, params.filterNotNull(), resolvedColumns) to diagnostics
+        return emit(analyzed, params, resolvedColumns, filter) to diagnostics
+    }
+
+    private fun resolveParams(
+        infos: List<ParamInfo>,
+        query: ParsedQuery,
+        registry: TypeRegistry,
+        diagnostics: MutableList<Diagnostic>,
+        predicate: ParsedPredicate? = null,
+    ): List<Param> {
+        val params = infos.mapNotNull { info ->
+            val type = registry.resolve(info.typeName)
+            if (type == null) {
+                val subject = "parameter \$${info.index}" + (predicate?.let { " of predicate '${it.name}'" } ?: "")
+                diagnostics += TypeMapper.unmapped(info.typeName, query, subject)
+                    .copy(line = predicate?.line ?: query.headerLine)
+                return@mapNotNull null
+            }
+            Param(Naming.propertyName(info.name ?: "param${info.index}"), type, info.index, info.nullable)
+        }
+        diagnostics += duplicates(params.map { it.name }) { name ->
+            val subject = predicate?.let { "Predicate '${it.name}'" } ?: "Query '${query.name}'"
+            Diagnostic(
+                severity = Severity.ERROR,
+                code = Diagnostic.DUPLICATE_PARAM_NAME,
+                file = query.file.toString(),
+                line = predicate?.line ?: query.headerLine,
+                query = query.name,
+                message = "$subject has two parameters named '$name'.",
+                hint = "Give each parameter a distinct name.",
+            )
+        }
+        return params
     }
 
     private fun duplicates(names: List<String>, build: (String) -> Diagnostic): List<Diagnostic> =
         names.groupingBy { it }.eachCount().filterValues { it > 1 }.keys.sorted().map(build)
 
-    private fun emit(analyzed: AnalyzedQuery, params: List<Param>, columns: List<Column>): Model {
+    private class KotlinPredicate(val analyzed: AnalyzedPredicate, val factory: String, val params: List<Param>)
+
+    private class FilterModel(
+        val analyzed: AnalyzedFilter,
+        val className: String,
+        val parameterName: String,
+        val predicates: List<KotlinPredicate>,
+    ) {
+        val parameter: String get() = "$parameterName: $className? = null"
+    }
+
+    private fun freeName(base: String, params: List<Param>): String =
+        generateSequence(base) { it + "_" }.first { candidate -> params.none { it.name == candidate } }
+
+    private fun emit(analyzed: AnalyzedQuery, params: List<Param>, columns: List<Column>, filter: FilterModel?): Model {
         val query = analyzed.query
         val imports = mutableSetOf<String>()
-        params.forEach { imports += it.type.imports }
-        if (params.any { it.nullable }) imports += "java.sql.Types"
+        val allParams = params + filter?.predicates.orEmpty().flatMap { it.params }
+        allParams.forEach { imports += it.type.imports }
+        if (allParams.any { it.nullable }) imports += "java.sql.Types"
+        if (filter != null) imports += "java.sql.PreparedStatement"
         columns.forEach { imports += it.type.imports }
 
         val rowClass = query.name + "Row"
@@ -320,12 +371,12 @@ internal object CodeGenerator {
         // mapper's parameter list is a compile-time contract against the query.
         val mapped = query.cardinality.expectsRows && columns.isNotEmpty() && !useScalar
         // A parameter named `mapper` would shadow it, so take the first free name.
-        val mapper = generateSequence("mapper") { it + "_" }
-            .first { candidate -> params.none { it.name == candidate } }
+        val mapper = freeName("mapper", params)
         val ctor = if (mapped) mapper else null
 
         val out = StringBuilder()
 
+        if (filter != null) out.append(emitFilter(filter))
         if (columns.isNotEmpty() && !useScalar) {
             out.append("data class $rowClass(\n")
             columns.forEach { out.append("    val ${it.property}: ${it.kotlinType},\n") }
@@ -345,12 +396,12 @@ internal object CodeGenerator {
 
         out.append(kdoc(query))
         val name = Naming.lowerCamel(query.name)
-        val arguments = params.joinToString(", ") { "${it.name}: ${it.kotlinType}" }
-        val plainFunction = "fun Connection.$name($arguments)"
+        val arguments = params.map { "${it.name}: ${it.kotlinType}" } + listOfNotNull(filter?.parameter)
+        val plainFunction = "fun Connection.$name(${arguments.joinToString(", ")})"
         val function = if (mapped) {
             buildString {
                 append("fun <T : Any> Connection.$name(\n")
-                params.forEach { append("    ${it.name}: ${it.kotlinType},\n") }
+                arguments.forEach { append("    $it,\n") }
                 append("    $mapper: (\n")
                 columns.forEach { append("        ${it.property}: ${it.kotlinType},\n") }
                 append("    ) -> T,\n")
@@ -360,7 +411,7 @@ internal object CodeGenerator {
             plainFunction
         }
 
-        val binds = binds(analyzed, params, indent = 8) { it.name }
+        val binds = binds(analyzed.bindings, params, indent = 8) { it.name }
 
         when (query.cardinality) {
             Cardinality.EXEC, Cardinality.EXECROWS -> {
@@ -379,9 +430,14 @@ internal object CodeGenerator {
 
             Cardinality.MANY -> {
                 out.append("$function: $returnType =\n")
-                out.append("    prepareStatement($constant).use { statement ->\n")
-                out.append(binds)
-                out.append("        statement.executeQuery().use { resultSet ->\n")
+                val statement = if (filter == null) "statement" else freeName("statement", params)
+                if (filter == null) {
+                    out.append("    prepareStatement($constant).use { statement ->\n")
+                    out.append(binds)
+                } else {
+                    out.append(filteredStatement(filter, constant, analyzed.bindings, params, statement))
+                }
+                out.append("        $statement.executeQuery().use { resultSet ->\n")
                 out.append("            val rows = ArrayList<$element>()\n")
                 out.append("            while (resultSet.next()) {\n")
                 out.append("                rows += ${construct(useScalar, ctor, rowClass, columns, indent = 16)}\n")
@@ -436,7 +492,8 @@ internal object CodeGenerator {
         val primarySignature = if (mapped) {
             val rowReturnType = checkNotNull(returnType(query.cardinality, rowClass))
             "$plainFunction: $rowReturnType".also {
-                out.append(delegate(name, params, rowClass, it, rowReturnType))
+                out.append(delegate(name, arguments, params.map { it.name } + listOfNotNull(filter?.parameterName),
+                    rowClass, it, rowReturnType))
             }
         } else {
             "$plainFunction: ${returnType ?: "Unit"}"
@@ -454,8 +511,15 @@ internal object CodeGenerator {
             else -> null
         }
         val mapperSignature = if (mapped) "$function: $returnType" else null
-        val contract = KotlinQuery(params, columns, listOfNotNull(primarySignature, mapperSignature, batchSignature))
-        return Model(out.toString(), imports, className, contract)
+        val factories = filter?.let {
+            it.predicates.map { predicate ->
+                "${filter.className}.${predicate.factory}(" +
+                    predicate.params.joinToString(", ") { "${it.name}: ${it.kotlinType}" } + "): ${filter.className}"
+            }
+        }.orEmpty()
+        val signatures = listOfNotNull(primarySignature, mapperSignature, batchSignature) + factories
+        val contract = KotlinQuery(params, columns, signatures)
+        return Model(out.toString(), imports, listOfNotNull(className, filter?.className), contract)
     }
 
     private fun returnType(cardinality: Cardinality, element: String): String? = when (cardinality) {
@@ -467,6 +531,68 @@ internal object CodeGenerator {
         Cardinality.COPY -> error("COPY is emitted separately")
     }
 
+    private fun emitFilter(filter: FilterModel): String = buildString {
+        val type = filter.className
+        append("/** A WHERE predicate for [${Naming.lowerCamel(type.removeSuffix("Filter"))}]. */\n")
+        append("class $type private constructor(\n")
+        append("    internal val sql: String,\n")
+        append("    internal val bind: Connection.(PreparedStatement, Int) -> Int,\n")
+        append(") {\n")
+        append("    infix fun and(other: $type): $type = combine(\"AND\", other)\n\n")
+        append("    infix fun or(other: $type): $type = combine(\"OR\", other)\n\n")
+        append("    private fun combine(operator: String, other: $type): $type =\n")
+        append("        $type(\"(\$sql \$operator \${other.sql})\") { statement, start ->\n")
+        append("            other.bind(this, statement, bind(this, statement, start))\n")
+        append("        }\n\n")
+        append("    companion object {\n")
+        filter.predicates.forEachIndexed { index, predicate ->
+            if (index > 0) append('\n')
+            val params = predicate.params
+            val arguments = params.joinToString(", ") { "${it.name}: ${it.kotlinType}" }
+            val expression = escape(predicate.analyzed.jdbcSql)
+            append("        fun ${predicate.factory}($arguments): $type =\n")
+            val bindings = predicate.analyzed.bindings
+            val statement = freeName("statement", params)
+            val start = freeName("start", params)
+            if (bindings.isEmpty()) {
+                append("            $type(\"$expression\") { _, $start -> $start }\n")
+            } else {
+                append("            $type(\"$expression\") { $statement, $start ->\n")
+                append(binds(bindings, params, 16, statement, { offset(start, it) }) { it.name })
+                append("                $start + ${bindings.size}\n")
+                append("            }\n")
+            }
+        }
+        append("    }\n")
+        append("}\n\n")
+    }
+
+    private fun filteredStatement(
+        filter: FilterModel,
+        constant: String,
+        bindings: List<Int>,
+        params: List<Param>,
+        statement: String,
+    ): String = buildString {
+        val name = filter.parameterName
+        val (slot, before) = filter.analyzed
+        append("    prepareStatement(\n")
+        append("        $name?.let { $constant.replaceRange(${slot.first}, ${slot.last + 1}, it.sql) } ?: $constant,\n")
+        append("    ).use { $statement ->\n")
+        append(binds(bindings.take(before), params, 8, statement) { it.name })
+        val call = "$name?.bind?.invoke(this, $statement, ${before + 1})"
+        val after = bindings.drop(before)
+        if (after.isEmpty()) {
+            append("        $call\n")
+        } else {
+            val next = freeName("nextPosition", params)
+            append("        val $next = $call ?: ${before + 1}\n")
+            append(binds(after, params, 8, statement, { offset(next, it) }) { it.name })
+        }
+    }
+
+    private fun offset(start: String, offset: Int): String = if (offset == 0) start else "$start + $offset"
+
     /**
      * The convenience overload: same query, mapped into the generated row class.
      * It exists so the common call site stays short, and so `Row` is a worked
@@ -474,12 +600,13 @@ internal object CodeGenerator {
      */
     private fun delegate(
         name: String,
-        params: List<Param>,
+        parameters: List<String>,
+        values: List<String>,
         rowClass: String,
         signature: String,
         returnType: String,
     ): String {
-        val arguments = (params.map { it.name } + "::$rowClass").joinToString(", ")
+        val arguments = (values + "::$rowClass").joinToString(", ")
         val header = "$signature ="
         return buildString {
             append("\n/** Maps each row to [$rowClass]. */\n")
@@ -487,7 +614,7 @@ internal object CodeGenerator {
                 append("$header\n")
             } else {
                 append("fun Connection.$name(\n")
-                params.forEach { append("    ${it.name}: ${it.kotlinType},\n") }
+                parameters.forEach { append("    $it,\n") }
                 append("): $returnType =\n")
             }
             val call = "    $name($arguments)"
@@ -495,7 +622,7 @@ internal object CodeGenerator {
                 append("$call\n")
             } else {
                 append("    $name(\n")
-                params.forEach { append("        ${it.name},\n") }
+                values.forEach { append("        $it,\n") }
                 append("        ::$rowClass,\n")
                 append("    )\n")
             }
@@ -520,7 +647,7 @@ internal object CodeGenerator {
             append("$signature =\n")
             append("    prepareStatement($constant).use { statement ->\n")
             append("        for (row in rows) {\n")
-            append(binds(analyzed, params, indent = 12) { if (single != null) "row" else "row.${it.name}" })
+            append(binds(analyzed.bindings, params, indent = 12) { if (single != null) "row" else "row.${it.name}" })
             append("            statement.addBatch()\n")
             append("        }\n")
             append("        statement.executeBatch()\n")
@@ -591,17 +718,19 @@ internal object CodeGenerator {
         out.append("    }\n")
         out.append("}\n")
 
-        return Model(out.toString(), imports, rowClass, KotlinQuery(emptyList(), columns, listOf(signature))) to emptyList()
+        return Model(out.toString(), imports, listOf(rowClass), KotlinQuery(emptyList(), columns, listOf(signature))) to emptyList()
     }
 
     private fun binds(
-        analyzed: AnalyzedQuery,
+        bindings: List<Int>,
         params: List<Param>,
         indent: Int,
+        statement: String = "statement",
+        index: (Int) -> String = { (it + 1).toString() },
         name: (Param) -> String,
-    ): String = analyzed.bindings.mapIndexed { position, original ->
+    ): String = bindings.mapIndexed { position, original ->
         val param = params.first { it.index == original }
-        " ".repeat(indent) + param.type.bind(position + 1, name(param), param.nullable) + "\n"
+        " ".repeat(indent) + param.type.bind(index(position), name(param), param.nullable, statement) + "\n"
     }.joinToString("")
 
     private fun construct(
@@ -634,15 +763,16 @@ internal object CodeGenerator {
         append("/**\n")
         // The query's own prose leads; it was kept out of the statement text.
         query.doc.forEach { line ->
-            append(if (line.isBlank()) " *\n" else " * ${line.replace("*/", "* /")}\n")
+            append(if (line.isBlank()) " *\n" else " * ${escapeComment(line)}\n")
         }
         if (query.doc.isNotEmpty()) append(" *\n")
         append(" * ```sql\n")
-        // `*/` inside the statement would close the comment early.
-        query.sql.split("\n").forEach { append(" * ${it.replace("*/", "* /")}\n") }
+        query.sql.split("\n").forEach { append(" * ${escapeComment(it)}\n") }
         append(" * ```\n")
         append(" */\n")
     }
+
+    private fun escapeComment(line: String): String = line.replace("/*", "/ *").replace("*/", "* /")
 
     private fun sqlConstant(name: String, sql: String): String {
         val lines = sql.split("\n")
@@ -657,4 +787,6 @@ internal object CodeGenerator {
         .replace("\\", "\\\\")
         .replace("\"", "\\\"")
         .replace("$", "\\$")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
 }

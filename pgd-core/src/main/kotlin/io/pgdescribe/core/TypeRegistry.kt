@@ -9,10 +9,10 @@ internal sealed interface ResolvedType {
     fun read(index: Int, nullable: Boolean): String
 
     /**
-     * Statement binding [name] at 1-based [position] of `statement`. When
+     * Statement binding [name] at the 1-based [position] expression of [statement]. When
      * [nullable], [name] is a `T?` and a null binds SQL NULL.
      */
-    fun bind(position: Int, name: String, nullable: Boolean = false): String
+    fun bind(position: String, name: String, nullable: Boolean, statement: String): String
 
     /** Expression rendering [name] as a COPY text field, or null if unsupported. */
     fun copyExpression(name: String, nullable: Boolean): String? = "pgdCopyText($name)"
@@ -39,12 +39,12 @@ internal class ScalarType(private val type: SqlType) : ResolvedType {
         }
     }
 
-    override fun bind(position: Int, name: String, nullable: Boolean): String {
+    override fun bind(position: String, name: String, nullable: Boolean, statement: String): String {
         val value = when (type.access) {
-            Access.OBJECT -> "statement.setObject($position, $name)"
-            else -> "statement.set${type.accessor}($position, $name)"
+            Access.OBJECT -> "$statement.setObject($position, $name)"
+            else -> "$statement.set${type.accessor}($position, $name)"
         }
-        return if (nullable) "if ($name == null) statement.setNull($position, Types.${type.jdbcType}) else $value" else value
+        return if (nullable) "if ($name == null) $statement.setNull($position, Types.${type.jdbcType}) else $value" else value
     }
 
     /** How an element of this type is recovered from an untyped array slot. */
@@ -69,8 +69,8 @@ internal class EnumType(
 
     // Sending the label as an untyped value lets Postgres coerce it to the enum,
     // whether or not the query casts the placeholder.
-    override fun bind(position: Int, name: String, nullable: Boolean): String =
-        "statement.setObject($position, $name${if (nullable) "?" else ""}.label, Types.OTHER)"
+    override fun bind(position: String, name: String, nullable: Boolean, statement: String): String =
+        "$statement.setObject($position, $name${if (nullable) "?" else ""}.label, Types.OTHER)"
 
     fun fromArrayElement(expression: String): String =
         "($expression as String?)?.let { $kotlin.fromLabel(it) }"
@@ -105,10 +105,10 @@ internal class ArrayType(
         }
     }
 
-    override fun bind(position: Int, name: String, nullable: Boolean): String {
+    override fun bind(position: String, name: String, nullable: Boolean, statement: String): String {
         val values = if (element is EnumType) "$name.map { it?.label }" else name
-        val value = "statement.setArray($position, createArrayOf(\"$elementPostgresName\", $values.toTypedArray()))"
-        return if (nullable) "if ($name == null) statement.setNull($position, Types.ARRAY) else $value" else value
+        val value = "$statement.setArray($position, createArrayOf(\"$elementPostgresName\", $values.toTypedArray()))"
+        return if (nullable) "if ($name == null) $statement.setNull($position, Types.ARRAY) else $value" else value
     }
 
     // COPY text format would need array-literal quoting rules of its own.

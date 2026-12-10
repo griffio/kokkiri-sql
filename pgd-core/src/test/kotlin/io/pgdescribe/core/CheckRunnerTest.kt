@@ -46,7 +46,107 @@ class CheckRunnerTest {
         assertTrue(report.ok, Reporters.toText(report))
         assertEquals(0, report.errorCount, Reporters.toText(report))
         assertEquals(4, report.migrationsApplied)
-        assertEquals(13, report.queriesChecked)
+        assertEquals(14, report.queriesChecked)
+    }
+
+    @Test
+    fun `Postgres rejects a stale predicate column and a non-Boolean predicate at their declarations`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("q.sql").writeText(
+                """
+                -- name: FindUsers :many
+                -- predicate: byName(name) = u.display_nmae = $1
+                -- predicate: id() = u.id
+                SELECT u.id FROM users u WHERE /* pgd:filter */ TRUE;
+                """.trimIndent(),
+            )
+        }
+        val diagnostics = checkGenerationFailure(config)
+        assertEquals(listOf("42703", "42804"), diagnostics.map { it.sqlState })
+        assertEquals(listOf(2, 3), diagnostics.map { it.line })
+        assertTrue(diagnostics.all { it.code == Diagnostic.SQL_ERROR && it.query == "FindUsers" })
+    }
+
+    @Test
+    fun `predicates cannot leave their expression and the slot cannot change the base grouping`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("q.sql").writeText(
+                """
+                -- name: Escaped :many
+                -- predicate: escaped() = TRUE) OR (TRUE
+                -- predicate: extraStatement() = TRUE; SELECT TRUE
+                SELECT id FROM users WHERE /* pgd:filter */ TRUE;
+
+                -- name: WrongScope :many
+                -- predicate: byId(id) = u.id = $1
+                SELECT u.id FROM users u JOIN users v ON /* pgd:filter */ TRUE WHERE u.id = v.id;
+
+                -- name: Ungrouped :many
+                -- predicate: always() = TRUE
+                SELECT id FROM users WHERE id = 1 OR id = 2 AND /* pgd:filter */ TRUE;
+
+                -- name: IgnoredMarker :many
+                -- predicate: always() = TRUE
+                SELECT id FROM users WHERE email = '/* pgd:filter */ TRUE';
+                """.trimIndent(),
+            )
+        }
+        val diagnostics = checkGenerationFailure(config)
+        assertEquals(List(5) { Diagnostic.FILTER_FORM }, diagnostics.map { it.code })
+        assertEquals(listOf(2, 3, 8, 12, 15), diagnostics.map { it.line })
+    }
+
+    @Test
+    fun `describe includes typed factories and accepts CTE scope and PostgreSQL question mark operators`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("q.sql").writeText(
+                """
+                -- name: FindUsers :many
+                -- predicate: byId(id) = u.id = $1
+                -- predicate: hasKey(key) = '{"yes": true}'::jsonb ? $1
+                -- predicate: escapedString() = E'\'; ()' <> '' -- comment with a closing parenthesis )
+                WITH source AS (SELECT id FROM users)
+                SELECT u.id FROM source u WHERE /* pgd:filter */ TRUE;
+                """.trimIndent(),
+            )
+        }
+        val report = DescribeRunner.run("FindUsers", config)
+        assertTrue(report.ok, Reporters.toText(report))
+        assertEquals(
+            listOf(
+                "fun Connection.findUsers(filter: FindUsersFilter? = null): List<Long>",
+                "FindUsersFilter.byId(id: Long): FindUsersFilter",
+                "FindUsersFilter.hasKey(key: String): FindUsersFilter",
+                "FindUsersFilter.escapedString(): FindUsersFilter",
+            ),
+            assertNotNull(report.description).kotlinSignatures,
+        )
+    }
+
+    @Test
+    fun `compat detects a parameter type change inside a predicate`() {
+        val config = project { migrations, queries ->
+            schema(migrations)
+            queries.resolve("q.sql").writeText(
+                """
+                -- name: FindUsers :many
+                -- params: limit
+                -- predicate: byId(id) = u.id = $1
+                SELECT u.email FROM users u WHERE /* pgd:filter */ TRUE LIMIT $1;
+                """.trimIndent(),
+            )
+        }
+        val candidate = config.migrationsDir.resolveSibling("candidate").createDirectories()
+        schema(candidate)
+        candidate.resolve("V002__id.sql").writeText("ALTER TABLE users ALTER COLUMN id TYPE integer;")
+        val report = CompatibilityRunner.run(config, candidate)
+        val diagnostic = report.diagnostics.single()
+        assertEquals(Diagnostic.COMPAT_PARAMETER_TYPE, diagnostic.code)
+        assertEquals(3, diagnostic.line)
+        assertEquals(SignatureChange("pg_catalog.int8", "pg_catalog.int4", 1), diagnostic.change)
     }
 
     @Test

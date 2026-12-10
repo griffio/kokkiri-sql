@@ -61,9 +61,7 @@ public object DescribeRunner {
         val sources = readQuerySources(config.queriesDir)
         val query = sources.queries.singleOrNull { it.name == name }
         val diagnostics = sources.diagnostics.filter { it.query == name }
-        val locations = (listOfNotNull(query?.let { it.file.toString() to it.headerLine }) +
-            diagnostics.map { it.file to it.line }).distinct()
-        if (locations.isEmpty()) {
+        if (query == null && diagnostics.isEmpty()) {
             return DescribeReport(listOf(Diagnostic(
                 severity = Severity.ERROR,
                 code = Diagnostic.QUERY_NOT_FOUND,
@@ -75,6 +73,9 @@ public object DescribeRunner {
             )))
         }
         // A malformed or empty declaration is omitted by the parser, but still claims its name.
+        val headerCodes = setOf(Diagnostic.MALFORMED_HEADER, Diagnostic.UNKNOWN_CARDINALITY, Diagnostic.EMPTY_QUERY)
+        val locations = (listOfNotNull(query?.let { it.file.toString() to it.headerLine }) +
+            diagnostics.filter { it.code in headerCodes }.map { it.file to it.line }).distinct()
         if (locations.size > 1 && diagnostics.none { it.code == Diagnostic.DUPLICATE_QUERY_NAME }) {
             val (file, line) = locations.first()
             return DescribeReport(diagnostics + Diagnostic(

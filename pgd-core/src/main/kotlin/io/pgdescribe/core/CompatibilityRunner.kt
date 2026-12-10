@@ -77,12 +77,14 @@ public object CompatibilityRunner {
         afterTypes: SignatureTypes,
     ): List<Diagnostic> = buildList {
         val query = before.query
-        fun change(code: String, message: String, old: String, new: String, position: Int? = null) {
+        fun change(
+            code: String, message: String, old: String, new: String, position: Int? = null, line: Int = query.headerLine,
+        ) {
             add(Diagnostic(
                 severity = Severity.ERROR,
                 code = code,
                 file = query.file.toString(),
-                line = query.headerLine,
+                line = line,
                 query = query.name,
                 message = message,
                 change = SignatureChange(old, new, position),
@@ -94,6 +96,19 @@ public object CompatibilityRunner {
             if (old != new) {
                 change(Diagnostic.COMPAT_PARAMETER_TYPE, "Parameter \$$index changed type.",
                     old.joinToString(" / "), new.joinToString(" / "), index)
+            }
+        }
+        for (predicate in query.predicates) {
+            val oldParams = beforeTypes.predicateParams[predicate.name] ?: continue
+            val newParams = afterTypes.predicateParams[predicate.name] ?: continue
+            for ((index, old) in oldParams.toSortedMap()) {
+                val new = newParams.getValue(index)
+                if (old != new) {
+                    change(
+                        Diagnostic.COMPAT_PARAMETER_TYPE, "Predicate '${predicate.name}' parameter \$$index changed type.",
+                        old.joinToString(" / "), new.joinToString(" / "), index, predicate.line,
+                    )
+                }
             }
         }
 

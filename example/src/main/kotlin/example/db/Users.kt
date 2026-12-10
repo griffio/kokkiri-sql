@@ -2,6 +2,7 @@
 package example.db
 
 import java.sql.Connection
+import java.sql.PreparedStatement
 import java.sql.Types
 import java.time.OffsetDateTime
 
@@ -156,6 +157,92 @@ fun <T : Any> Connection.searchUsers(
 /** Maps each row to [SearchUsersRow]. */
 fun Connection.searchUsers(emailFragment: String?): List<SearchUsersRow> =
     searchUsers(emailFragment, ::SearchUsersRow)
+
+/** A WHERE predicate for [listUsers]. */
+class ListUsersFilter private constructor(
+    internal val sql: String,
+    internal val bind: Connection.(PreparedStatement, Int) -> Int,
+) {
+    infix fun and(other: ListUsersFilter): ListUsersFilter = combine("AND", other)
+
+    infix fun or(other: ListUsersFilter): ListUsersFilter = combine("OR", other)
+
+    private fun combine(operator: String, other: ListUsersFilter): ListUsersFilter =
+        ListUsersFilter("($sql $operator ${other.sql})") { statement, start ->
+            other.bind(this, statement, bind(this, statement, start))
+        }
+
+    companion object {
+        fun byContact(value: String): ListUsersFilter =
+            ListUsersFilter("(\nu.email = ?  OR u.display_name = ? \n)") { statement, start ->
+                statement.setString(start, value)
+                statement.setString(start + 1, value)
+                start + 2
+            }
+
+        fun byId(id: Long): ListUsersFilter =
+            ListUsersFilter("(\nu.id = ? \n)") { statement, start ->
+                statement.setLong(start, id)
+                start + 1
+            }
+    }
+}
+
+data class ListUsersRow(
+    val id: Long,
+    val email: String,
+)
+
+private const val LIST_USERS: String =
+    "SELECT u.id, u.email\n" +
+        "FROM users u\n" +
+        "WHERE (u.active = ? ) AND /* pgd:filter */ TRUE\n" +
+        "ORDER BY u.id\n" +
+        "LIMIT ? "
+
+/**
+ * ```sql
+ * SELECT u.id, u.email
+ * FROM users u
+ * WHERE (u.active = $1) AND / * pgd:filter * / TRUE
+ * ORDER BY u.id
+ * LIMIT $2
+ * ```
+ */
+fun <T : Any> Connection.listUsers(
+    active: Boolean,
+    resultLimit: Long,
+    filter: ListUsersFilter? = null,
+    mapper: (
+        id: Long,
+        email: String,
+    ) -> T,
+): List<T> =
+    prepareStatement(
+        filter?.let { LIST_USERS.replaceRange(77, 81, it.sql) } ?: LIST_USERS,
+    ).use { statement ->
+        statement.setBoolean(1, active)
+        val nextPosition = filter?.bind?.invoke(this, statement, 2) ?: 2
+        statement.setLong(nextPosition, resultLimit)
+        statement.executeQuery().use { resultSet ->
+            val rows = ArrayList<T>()
+            while (resultSet.next()) {
+                rows += mapper(
+                    resultSet.getLong(1),
+                    checkNotNull(resultSet.getString(2)),
+                )
+            }
+            rows
+        }
+    }
+
+/** Maps each row to [ListUsersRow]. */
+fun Connection.listUsers(
+    active: Boolean,
+    resultLimit: Long,
+    filter: ListUsersFilter? = null,
+): List<ListUsersRow> =
+    listUsers(active, resultLimit, filter, ::ListUsersRow)
 
 data class InsertUserRow(
     val id: Long,

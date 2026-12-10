@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
  * Bumped when diagnostics or generated output could change. Build tools use it
  * as a cache key so upgrading pgd re-runs the affected tasks.
  */
-public const val PGD_VERSION: String = "0.5.1"
+public const val PGD_VERSION: String = "0.5.2"
 
 @Serializable
 public enum class Severity { ERROR, WARNING }
@@ -80,6 +80,7 @@ public data class Diagnostic(
         public const val ORPHAN_SQL: String = "PGD2004"
         public const val EMPTY_QUERY: String = "PGD2005"
         public const val QUERY_NOT_FOUND: String = "PGD2006"
+        public const val FILTER_FORM: String = "PGD2007"
 
         /** Two Postgres enums, or two labels, collapse to the same Kotlin name. */
         public const val ENUM_COLLISION: String = "PGD4004"

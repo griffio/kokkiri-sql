@@ -1,6 +1,7 @@
 package io.pgdescribe.core
 
 import java.sql.Connection
+import java.sql.ParameterMetaData
 import java.sql.SQLException
 import org.postgresql.PGResultSetMetaData
 
@@ -37,6 +38,7 @@ public data class AnalyzedQuery(
     val bindings: List<Int>,
     /** A parser was available, but could not supply facts for this query. */
     val nullabilityFallback: Boolean = false,
+    val filter: AnalyzedFilter? = null,
 )
 
 public data class QueryAnalysis(
@@ -56,8 +58,42 @@ public class QueryAnalyzer(
     private val parser: SqlParser? = null,
 ) {
 
-    public fun analyze(query: ParsedQuery): QueryAnalysis =
-        if (query.cardinality.isCopy) analyzeCopy(query) else analyzePrepared(query)
+    public fun analyze(query: ParsedQuery): QueryAnalysis {
+        val rewritten = SqlRewriter.toJdbc(query.sql)
+        val markers = QueryFilter.markers(query.sql, rewritten)
+        if (markers.isEmpty() && query.predicates.isEmpty()) {
+            return if (query.cardinality.isCopy) analyzeCopy(query) else analyzePrepared(query, rewritten)
+        }
+
+        val jdbc = SqlRewriter.toJdbc(query.sql, nativeQuestionMarks = true)
+        val marker = markers.singleOrNull()
+        val slot = marker?.let { QueryFilter.slot(query.sql, jdbc, it) }
+        val problem = when {
+            query.cardinality != Cardinality.MANY -> "Optional WHERE filters require a :many SELECT."
+            query.predicates.isEmpty() -> "The filter slot needs at least one predicate declaration."
+            slot == null -> "Expected one filter slot at the end of the outer WHERE condition."
+            else -> null
+        }
+        if (problem != null) {
+            val line = markers.firstOrNull()?.let { query.sql.take(it.first).count { ch -> ch == '\n' } + query.sqlStartLine }
+                ?: query.predicates.first().line
+            return QueryAnalysis(null, listOf(QueryFilter.problem(
+                query, line, problem,
+                "Use `WHERE /* pgd:filter */ TRUE` or `WHERE (required_condition) AND /* pgd:filter */ TRUE`.",
+            )))
+        }
+
+        val base = analyzePrepared(query, jdbc)
+        val analyzed = base.analyzed ?: return base
+        val before = SqlRewriter.toJdbc(query.sql.take(checkNotNull(slot).first), nativeQuestionMarks = true)
+        val start = before.jdbcSql.length
+        val jdbcSlot = start until start + slot.count()
+        val diagnostics = base.diagnostics.toMutableList()
+        val predicates = query.predicates.mapNotNull {
+            analyzePredicate(query, it, jdbc.jdbcSql, jdbcSlot, before.bindings.size, diagnostics)
+        }
+        return QueryAnalysis(analyzed.copy(filter = AnalyzedFilter(jdbcSlot, before.bindings.size, predicates)), diagnostics)
+    }
 
     /**
      * COPY is described through a stand-in SELECT, so the column list is checked
@@ -110,9 +146,8 @@ public class QueryAnalyzer(
         }
     }
 
-    private fun analyzePrepared(query: ParsedQuery): QueryAnalysis {
+    private fun analyzePrepared(query: ParsedQuery, rewritten: SqlRewriter.Rewritten): QueryAnalysis {
         val diagnostics = mutableListOf<Diagnostic>()
-        val rewritten = SqlRewriter.toJdbc(query.sql)
 
         fun error(code: String, message: String, hint: String) {
             diagnostics += Diagnostic(
@@ -131,39 +166,9 @@ public class QueryAnalyzer(
                 val parameterMetaData = statement.parameterMetaData
                 val resultMetaData = statement.metaData
 
-                val typesByPlaceholder = LinkedHashMap<Int, MutableList<String?>>()
-                rewritten.bindings.forEachIndexed { position, original ->
-                    val typeName = runCatching {
-                        parameterMetaData.getParameterTypeName(position + 1)
-                    }.getOrNull()
-                    typesByPlaceholder.getOrPut(original) { mutableListOf() } += typeName
-                }
-
-                val params = typesByPlaceholder.entries.sortedBy { it.key }.map { (original, types) ->
-                    val typeName = types.first()
-                    if (typeName.isNullOrBlank() || typeName in UNRESOLVED) {
-                        error(
-                            Diagnostic.UNRESOLVED_PARAM,
-                            "Postgres could not determine the type of parameter \$$original.",
-                            "Add an explicit cast at the placeholder, e.g. \$$original::uuid.",
-                        )
-                    } else if (types.distinct().size > 1) {
-                        error(
-                            Diagnostic.PARAM_TYPE_CONFLICT,
-                            "Parameter \$$original is used in ${types.size} places and Postgres inferred " +
-                                "different types for them: ${types.joinToString(", ") { it ?: "unknown" }}.",
-                            "Cast every occurrence to the same type, e.g. \$$original::text.",
-                        )
-                    }
-                    val name = query.paramNames.getOrNull(original - 1)
-                    ParamInfo(
-                        index = original,
-                        name = name,
-                        typeName = typeName,
-                        occurrences = types.size,
-                        nullable = name != null && name in query.nullableParams,
-                    )
-                }
+                val params = readParams(
+                    parameterMetaData, rewritten.bindings, query.paramNames, query.nullableParams, 0, ::error,
+                )
 
                 val columnCount = resultMetaData?.columnCount ?: 0
                 val base = resultMetaData as? PGResultSetMetaData
@@ -209,6 +214,78 @@ public class QueryAnalyzer(
                     queryName = query.name,
                 ),
             )
+        }
+    }
+
+    private fun analyzePredicate(
+        query: ParsedQuery,
+        predicate: ParsedPredicate,
+        jdbcSql: String,
+        slot: IntRange,
+        bindingsBefore: Int,
+        diagnostics: MutableList<Diagnostic>,
+    ): AnalyzedPredicate? {
+        val rewritten = SqlRewriter.toJdbc(predicate.sql, nativeQuestionMarks = true)
+        val expression = QueryFilter.expression(rewritten)
+        val subject = "Predicate '${predicate.name}'"
+        if (expression == null) {
+            diagnostics += QueryFilter.problem(
+                query, predicate.line, "$subject must be a single Boolean expression.",
+                "Check for unmatched delimiters or a statement terminator.",
+            )
+            return null
+        }
+        val variant = jdbcSql.replaceRange(slot, expression)
+        return try {
+            connection.prepareStatement(variant).use { statement ->
+                val params = readParams(
+                    statement.parameterMetaData, rewritten.bindings, predicate.paramNames, predicate.nullableParams,
+                    bindingsBefore,
+                ) { code, message, hint ->
+                    diagnostics += QueryFilter.problem(query, predicate.line, "$subject. $message", hint).copy(code = code)
+                }
+                AnalyzedPredicate(predicate, params, expression, rewritten.bindings)
+            }
+        } catch (e: SQLException) {
+            diagnostics += SqlErrors.toDiagnostic(
+                e, Diagnostic.SQL_ERROR, query.file.toString(), predicate.sql, predicate.line, query.name,
+                messagePrefix = "$subject. ",
+            ).copy(line = predicate.line, column = null)
+            null
+        }
+    }
+
+    private fun readParams(
+        metadata: ParameterMetaData,
+        bindings: List<Int>,
+        names: List<String>,
+        nullable: Set<String>,
+        bindingsBefore: Int,
+        error: (String, String, String) -> Unit,
+    ): List<ParamInfo> {
+        val typesByPlaceholder = linkedMapOf<Int, MutableList<String?>>()
+        bindings.forEachIndexed { position, original ->
+            val type = runCatching { metadata.getParameterTypeName(bindingsBefore + position + 1) }.getOrNull()
+            typesByPlaceholder.getOrPut(original) { mutableListOf() } += type
+        }
+        return typesByPlaceholder.toSortedMap().map { (original, types) ->
+            val typeName = types.first()
+            if (typeName.isNullOrBlank() || typeName in UNRESOLVED) {
+                error(
+                    Diagnostic.UNRESOLVED_PARAM,
+                    "Postgres could not determine the type of parameter \$$original.",
+                    "Add an explicit cast at the placeholder, e.g. \$$original::uuid.",
+                )
+            } else if (types.distinct().size > 1) {
+                error(
+                    Diagnostic.PARAM_TYPE_CONFLICT,
+                    "Parameter \$$original is used in ${types.size} places and Postgres inferred " +
+                        "different types for them: ${types.joinToString(", ") { it ?: "unknown" }}.",
+                    "Cast every occurrence to the same type, e.g. \$$original::text.",
+                )
+            }
+            val name = names.getOrNull(original - 1)
+            ParamInfo(original, name, typeName, types.size, name != null && name in nullable)
         }
     }
 

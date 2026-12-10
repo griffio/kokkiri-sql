@@ -4,9 +4,8 @@ package io.pgdescribe.core
  * Query files use native `$1` placeholders so they stay runnable in psql, but
  * JDBC only understands `?`. This rewrites one into the other.
  *
- * Every `$n` is replaced by `?` padded with spaces to exactly the same width,
- * so character offsets are identical in both strings and a position reported by
- * Postgres still points at the right column of the original file.
+ * Every `$n` is replaced by `?` padded to the same width. The filter path also
+ * escapes native question mark operators as `??` for pgjdbc.
  *
  * The same rewrite is what the generated JDBC code will execute, so this is not
  * analysis-only scaffolding.
@@ -15,22 +14,26 @@ internal object SqlRewriter {
 
     data class Rewritten(
         val jdbcSql: String,
-        /** For each `?` in [jdbcSql], in order, the original `$n` it came from. */
+        /** For each JDBC bind in [jdbcSql], in order, the original `$n` it came from. */
         val bindings: List<Int>,
         /**
-         * [jdbcSql] with every string literal, quoted identifier and comment
-         * blanked to spaces, same length. Safe to run keyword searches over.
+         * The source with every string literal, quoted identifier and comment
+         * blanked to spaces. Safe to run keyword searches over.
          */
         val masked: String,
+        val blockComments: List<IntRange>,
+        val terminated: Boolean,
     ) {
         /** Distinct original placeholders, ascending. */
         val distinct: List<Int> get() = bindings.distinct().sorted()
     }
 
-    fun toJdbc(sql: String): Rewritten {
+    fun toJdbc(sql: String, nativeQuestionMarks: Boolean = false): Rewritten {
         val out = StringBuilder(sql.length)
         val masked = StringBuilder(sql.length)
         val bindings = mutableListOf<Int>()
+        val blockComments = mutableListOf<IntRange>()
+        var terminated = true
         var i = 0
 
         // Newlines are kept while masking so line numbers survive.
@@ -65,16 +68,29 @@ internal object SqlRewriter {
                     }
                     out.append(sql, start, i)
                     blank(start, i)
+                    blockComments += start until i
+                    terminated = depth == 0
                 }
 
                 c == '\'' || c == '"' -> {
                     val quote = c
                     val start = i
+                    val escape = quote == '\'' && start > 0 && sql[start - 1].equals('e', ignoreCase = true) &&
+                        (start < 2 || !isIdentifierPart(sql[start - 2]))
+                    terminated = false
                     i++
                     while (i < sql.length) {
-                        if (sql[i] == quote) {
+                        if (escape && sql[i] == '\\') {
+                            i = minOf(i + 2, sql.length)
+                        } else if (sql[i] == quote) {
                             // A doubled quote is an escaped quote, not the end.
-                            if (i + 1 < sql.length && sql[i + 1] == quote) i += 2 else { i++; break }
+                            i++
+                            if (i < sql.length && sql[i] == quote) {
+                                i++
+                            } else {
+                                terminated = true
+                                break
+                            }
                         } else {
                             i++
                         }
@@ -100,7 +116,9 @@ internal object SqlRewriter {
                             i++
                         } else {
                             val tag = sql.substring(i, tagEnd)
-                            val close = sql.indexOf(tag, tagEnd).let { if (it == -1) sql.length else it + tag.length }
+                            val end = sql.indexOf(tag, tagEnd)
+                            terminated = end != -1
+                            val close = if (terminated) end + tag.length else sql.length
                             out.append(sql, i, close)
                             blank(i, close)
                             i = close
@@ -108,16 +126,28 @@ internal object SqlRewriter {
                     }
                 }
 
+                isIdentifierStart(c) -> {
+                    val start = i++
+                    while (i < sql.length && isIdentifierPart(sql[i])) i++
+                    out.append(sql, start, i)
+                    masked.append(sql, start, i)
+                }
+
                 else -> {
                     out.append(c)
+                    if (c == '?' && nativeQuestionMarks) out.append(c)
                     masked.append(c)
                     i++
                 }
             }
         }
 
-        return Rewritten(out.toString(), bindings, masked.toString())
+        return Rewritten(out.toString(), bindings, masked.toString(), blockComments, terminated)
     }
+
+    private fun isIdentifierStart(c: Char): Boolean = c.isLetter() || c == '_' || c.code >= 128
+
+    private fun isIdentifierPart(c: Char): Boolean = isIdentifierStart(c) || c.isDigit() || c == '$'
 
     /** `$12` at [start] returns 12 and the index just past the digits. */
     private fun readParameter(sql: String, start: Int): Pair<Int, Int>? {

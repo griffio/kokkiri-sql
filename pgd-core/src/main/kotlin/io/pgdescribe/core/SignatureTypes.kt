@@ -11,7 +11,11 @@ import org.postgresql.core.ResultHandlerBase
 import org.postgresql.core.Tuple
 import org.postgresql.jdbc.PreferQueryMode
 
-internal data class SignatureTypes(val params: Map<Int, List<String>>, val columns: List<String>)
+internal data class SignatureTypes(
+    val params: Map<Int, List<String>>,
+    val columns: List<String>,
+    val predicateParams: Map<String, Map<Int, List<String>>> = emptyMap(),
+)
 
 /**
  * JDBC type names can lose the schema of a type on the search path, and can
@@ -51,6 +55,25 @@ internal class SignatureTypeReader(connection: Connection) {
         } else {
             analyzed.jdbcSql
         }
+        val (parameterTypes, columnTypes) = describe(sql)
+        check(columnTypes.size == analyzed.columns.size && parameterTypes.size == analyzed.bindings.size) {
+            "Unexpected signature metadata for ${analyzed.query.name}."
+        }
+        val predicateParams = analyzed.filter?.let { filter ->
+            filter.predicates.associate { predicate ->
+                val variant = sql.replaceRange(filter.slot, predicate.jdbcSql)
+                val (types, _) = describe(variant)
+                val localTypes = types.drop(filter.bindingsBefore).take(predicate.bindings.size)
+                predicate.predicate.name to typesByPlaceholder(predicate.bindings, localTypes)
+            }
+        }.orEmpty()
+        return SignatureTypes(typesByPlaceholder(analyzed.bindings, parameterTypes), columnTypes, predicateParams)
+    }
+
+    private fun typesByPlaceholder(bindings: List<Int>, types: List<String>): Map<Int, List<String>> =
+        bindings.zip(types).groupBy({ it.first }, { it.second }).mapValues { (_, values) -> values.distinct() }
+
+    private fun describe(sql: String): Pair<List<String>, List<String>> {
         val query = executor.createQuery(sql, true, true).query
         val handler = object : ResultHandlerBase() {
             var fields: Array<Field> = emptyArray()
@@ -72,16 +95,7 @@ internal class SignatureTypeReader(connection: Connection) {
                 0,
                 QueryExecutor.QUERY_DESCRIBE_ONLY or QueryExecutor.QUERY_SUPPRESS_BEGIN,
             )
-            val parameterTypes = parameters.typeOIDs.map(::typeName)
-            check(handler.fields.size == analyzed.columns.size && parameterTypes.size == analyzed.bindings.size) {
-                "Unexpected signature metadata for ${analyzed.query.name}."
-            }
-            return SignatureTypes(
-                params = analyzed.bindings.zip(parameterTypes)
-                    .groupBy({ it.first }, { it.second })
-                    .mapValues { (_, types) -> types.distinct() },
-                columns = handler.fields.map { typeName(it.oid) },
-            )
+            return parameters.typeOIDs.map(::typeName) to handler.fields.map { typeName(it.oid) }
         } finally {
             query.close()
         }

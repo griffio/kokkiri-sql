@@ -328,6 +328,47 @@ Arguments are positional, because Kotlin does not allow named arguments when
 invoking a function type. The parameter names are still there for the IDE, and
 `Row` stays as the worked example of the shape a mapper has to match.
 
+### Composing WHERE predicates
+
+A `:many` SELECT can declare one optional WHERE filter and a set of predicates
+that Kotlin callers can combine at runtime.
+
+```sql
+-- name: ListUsers :many
+-- params: active, resultLimit
+-- predicate: byContact(value) = u.email = $1 OR u.display_name = $1
+-- predicate: byId(id) = u.id = $1
+SELECT u.id, u.email
+FROM users u
+WHERE (u.active = $1) AND /* pgd:filter */ TRUE
+ORDER BY u.id
+LIMIT $2;
+```
+
+Each `-- predicate:` line declares a factory and one Boolean SQL expression.
+Number placeholders from `$1` within each declaration and list their names in
+that order. Use `name?` for a nullable parameter and `()` for a factory with no
+parameters. PostgreSQL checks every expression in the query's scope and infers
+the factory's argument types.
+
+Put `/* pgd:filter */ TRUE` at the end of the outer WHERE condition. Enclose any
+required condition in parentheses before `AND`, as above, or use
+`WHERE /* pgd:filter */ TRUE` by itself. The base SQL runs directly in PostgreSQL
+with `TRUE` in place of the optional filter.
+
+```kotlin
+val filter = ListUsersFilter.byContact("Ada")
+    .or(ListUsersFilter.byContact("ada@example.com"))
+    .and(ListUsersFilter.byId(42L))
+
+val matches = connection.listUsers(active = true, resultLimit = 20, filter = filter)
+val allActive = connection.listUsers(active = true, resultLimit = 20)
+```
+
+The generated filter type belongs to its query. Each `and` or `or` call groups
+its two operands, and the generated JDBC code binds every placeholder occurrence
+in SQL order.
+
 ### Bulk loading and batching
 
 `:copy` generates a streaming loader over `COPY ... FROM STDIN`:

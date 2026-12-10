@@ -2,7 +2,9 @@ package example
 
 import example.db.AnnotateEventParams
 import example.db.BulkLoadEventsRow
+import example.db.ListUsersFilter
 import example.db.Mood
+import example.db.listUsers
 import example.db.deactivateStaleUsers
 import example.db.findActiveUsers
 import example.db.findUserByEmail
@@ -90,6 +92,27 @@ class GeneratedCodeTest {
             // And back to NULL on the same connection, where pgjdbc may have
             // server-prepared the statement with a typed parameter by now.
             repeat(6) { assertEquals(2, connection.searchUsers(null).size) }
+        }
+    }
+
+    @Test
+    fun `a composed filter binds each occurrence in SQL order`() {
+        withSchema { connection ->
+            connection.insertUser("ada@example.com", "Ada")
+            val grace = connection.insertUser("grace@example.org", "Grace")!!
+            val inactive = connection.insertUser("inactive@example.com", "Ada")!!
+            connection.prepareStatement("UPDATE users SET active = false WHERE id = ?").use { statement ->
+                statement.setLong(1, inactive.id)
+                statement.executeUpdate()
+            }
+
+            assertEquals(listOf("ada@example.com"), connection.listUsers(true, 1).map { it.email })
+            val filter = ListUsersFilter.byContact("Ada")
+                .or(ListUsersFilter.byContact("grace@example.org"))
+                .and(ListUsersFilter.byId(grace.id).or(ListUsersFilter.byId(inactive.id)))
+
+            assertEquals(listOf("grace@example.org"), connection.listUsers(true, 10, filter).map { it.email })
+            assertEquals(listOf("inactive@example.com"), connection.listUsers(false, 10, filter) { _, email -> email })
         }
     }
 

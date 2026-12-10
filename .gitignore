@@ -7,4 +7,5 @@ build/
 /pgd-cli/native-libs/
 /benchmark/__pycache__/
 !/benchmark/fixtures/**/*.sql
+!/example/db/**/*.sql
 !/gradle/wrapper/gradle-wrapper.jar
