@@ -78,6 +78,123 @@ class CliJsonTest {
     }
 
     @Test
+    fun `compat reports SQL rejected only by candidate migrations`() {
+        val deployed = project()
+        val candidate = project()
+        candidate.resolve("migrations/V002__drop_id.sql").writeText("ALTER TABLE users DROP COLUMN id;")
+        val report = run(*compatArgs(deployed, candidate)).report(1, "validation")
+        val diagnostic = report.getValue("diagnostics").jsonArray.single().jsonObject
+        assertEquals("PGD1001", diagnostic.string("code"))
+        assertEquals("42703", diagnostic.string("sqlState"))
+        assertEquals("FindUsers", diagnostic.string("query"))
+        assertEquals(deployed.resolve("queries/users.sql").toString(), diagnostic.string("file"))
+        assertEquals(2, diagnostic.getValue("line").jsonPrimitive.int)
+        assertTrue("candidate migrations" in diagnostic.string("detail"))
+    }
+
+    @Test
+    fun `compat reports ordered signature changes that still describe`() {
+        val deployed = project()
+        val candidate = project()
+        val schema = "CREATE TABLE users (id bigint NOT NULL, name text NOT NULL, active boolean);"
+        for (root in listOf(deployed, candidate)) root.resolve("migrations/V001__users.sql").writeText(schema)
+        candidate.resolve("migrations/V002__change_users.sql").writeText(
+            """
+            ALTER TABLE users ALTER COLUMN id TYPE integer, ALTER COLUMN name DROP NOT NULL;
+            ALTER TABLE users RENAME COLUMN active TO enabled;
+            ALTER TABLE users ADD COLUMN created_at timestamptz;
+            """.trimIndent(),
+        )
+        val queries = deployed.resolve("queries/users.sql")
+        queries.writeText(
+            """
+            -- name: LookupUser :one
+            SELECT id, name FROM users WHERE id = ${'$'}1;
+
+            -- name: ListUsers :many
+            SELECT u.* FROM users u;
+
+            -- name: CountUsers :exactlyone
+            SELECT count(*) FROM users;
+            """.trimIndent(),
+        )
+        EmbeddedPostgresServer.start().use { server ->
+            val url = server.urlFor("postgres")
+            run("check", "--dir", candidate.toString(), "--queries", queries.parent.toString(), "--url", url,
+                "--format", "json").report(0)
+            val invocation = run(*compatArgs(deployed, candidate), "--url", url)
+            val report = invocation.report(1, "validation")
+            assertEquals(1, report.getValue("deployedMigrationsApplied").jsonPrimitive.int)
+            assertEquals(2, report.getValue("migrationsApplied").jsonPrimitive.int)
+            assertEquals(3, report.getValue("queriesChecked").jsonPrimitive.int)
+            val diagnostics = report.getValue("diagnostics").jsonArray.map { it.jsonObject }
+
+            fun assertChange(query: String, code: String, old: String, new: String, position: Int?, line: Int) {
+                val diagnostic = diagnostics.single { it.string("query") == query && it.string("code") == code }
+                assertEquals(queries.toString(), diagnostic.string("file"))
+                assertEquals(line, diagnostic.getValue("line").jsonPrimitive.int)
+                val change = diagnostic.getValue("change").jsonObject
+                assertEquals(old, change.string("before"))
+                assertEquals(new, change.string("after"))
+                assertEquals(position, change.getValue("position").takeUnless { it == JsonNull }?.jsonPrimitive?.int)
+            }
+
+            assertChange("LookupUser", "PGD6001", "pg_catalog.int8", "pg_catalog.int4", 1, 1)
+            assertChange("LookupUser", "PGD6004", "pg_catalog.int8", "pg_catalog.int4", 1, 1)
+            assertChange("LookupUser", "PGD6005", "non-null", "nullable", 2, 1)
+            assertChange("ListUsers", "PGD6002", "3", "4", null, 4)
+            assertChange("ListUsers", "PGD6003", "active", "enabled", 3, 4)
+            val warning = diagnostics.single { it.string("severity") == "WARNING" }
+            assertEquals("PGD6006", warning.string("code"))
+            assertEquals("ListUsers", warning.string("query"))
+            assertEquals(5, warning.getValue("line").jsonPrimitive.int)
+            assertEquals(10, warning.getValue("column").jsonPrimitive.int)
+            assertTrue(diagnostics.none { it.string("query") == "CountUsers" })
+
+            val text = run(*compatArgs(deployed, candidate), "--format", "text", "--quiet", "--url", url)
+            assertEquals(1, text.exitCode)
+            assertTrue("Changed from 'pg_catalog.int8' to 'pg_catalog.int4'." in text.stdout)
+        }
+    }
+
+    @Test
+    fun `compat compares qualified type names across independently migrated databases`() {
+        val deployed = project()
+        val candidate = project()
+        val schema = """
+            CREATE SCHEMA a;
+            CREATE SCHEMA b;
+            CREATE TYPE a.status AS ENUM ('ready');
+            CREATE TYPE b.status AS ENUM ('ready');
+            CREATE TABLE jobs (id bigserial PRIMARY KEY, states a.status[] NOT NULL);
+        """.trimIndent()
+        deployed.resolve("migrations/V001__users.sql").writeText(schema)
+        candidate.resolve("migrations/V001__users.sql").writeText(schema)
+        deployed.resolve("queries/users.sql").writeText(
+            "-- name: ListJobs :many\nSELECT * FROM jobs WHERE states = ${'$'}1;\n",
+        )
+        // The candidate's own queries are irrelevant, even if they would fail.
+        candidate.resolve("queries/users.sql").writeText("-- name: Unused :one\nSELECT missing FROM jobs;")
+        candidate.resolve("migrations/V002__unrelated.sql").writeText("CREATE TABLE unrelated (id integer);")
+        EmbeddedPostgresServer.start().use { server ->
+            val args = compatArgs(deployed, candidate) + arrayOf("--url", server.urlFor("postgres") + "&currentSchema=public,a,b")
+            val compatible = run(*args).report(0)
+            assertEquals("PGD6006", compatible.getValue("diagnostics").jsonArray.single().jsonObject.string("code"))
+
+            candidate.resolve("migrations/V003__move_status.sql").writeText(
+                "ALTER TABLE jobs ALTER COLUMN states TYPE b.status[] USING states::text::b.status[];",
+            )
+            val incompatible = run(*args).report(1, "validation")
+            val diagnostics = incompatible.getValue("diagnostics").jsonArray.map { it.jsonObject }
+            for (code in listOf("PGD6001", "PGD6004")) {
+                val change = diagnostics.single { it.string("code") == code }.getValue("change").jsonObject
+                assertEquals("a.status[]", change.string("before"))
+                assertEquals("b.status[]", change.string("after"))
+            }
+        }
+    }
+
+    @Test
     fun `a missing parser is an environment failure with the existing diagnostic exit code`() {
         val root = project()
         root.resolve("pgd.toml").writeText("nullability = \"precise\"\n")
@@ -96,6 +213,8 @@ class CliJsonTest {
             arrayOf("unknown", "--format=json"),
             arrayOf("--format", "json"),
             arrayOf("clean", "--format", "json"),
+            arrayOf("compat", "--format", "json"),
+            arrayOf("check", "--deployed-dir", ".", "--format", "json"),
             arrayOf("check", "--format", "json", "--format", "xml"),
         )
         for (args in badInvocations) {
@@ -153,6 +272,11 @@ class CliJsonTest {
             .writeText("-- name: FindUsers :many\nSELECT $column FROM users;\n")
         return root
     }
+
+    private fun compatArgs(deployed: Path, candidate: Path): Array<String> =
+        arrayOf("compat", "--deployed-dir", deployed.toString(), "--dir", candidate.toString(), "--format", "json")
+
+    private fun JsonObject.string(key: String): String = getValue(key).jsonPrimitive.content
 
     private fun run(vararg args: String): Invocation {
         val executable = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"

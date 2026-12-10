@@ -22,6 +22,7 @@ public object Reporters {
                 report.errorCount,
                 report.warningCount,
                 report.nullability,
+                report.deployedMigrationsApplied,
             )
 
     public fun toText(report: GenerateReport, relativeTo: Path? = null): String = buildString {
@@ -58,6 +59,7 @@ public object Reporters {
             val position = listOfNotNull(file, d.line.toString(), d.column?.toString()).joinToString(":")
             val subject = d.query?.let { "$it: " } ?: ""
             out.append("$position: ${d.severity.name.lowercase()} [${d.code}] $subject${d.message}\n")
+            d.change?.let { out.append("  Changed from '${it.before}' to '${it.after}'.\n") }
             d.detail?.let { out.append("  detail: $it\n") }
             d.hint?.let { out.append("  hint:   $it\n") }
         }
@@ -65,8 +67,11 @@ public object Reporters {
         return out.toString()
     }
 
-    private fun summary(queries: Int, migrations: Int, errors: Int, warnings: Int, nullability: String?): String =
-        "Checked $queries quer${if (queries == 1) "y" else "ies"} against $migrations migration(s): " +
+    private fun summary(
+        queries: Int, migrations: Int, errors: Int, warnings: Int, nullability: String?, deployedMigrations: Int? = null,
+    ): String =
+        "Checked $queries quer${if (queries == 1) "y" else "ies"} against " +
+            (deployedMigrations?.let { "$it deployed and $migrations candidate migration(s)" } ?: "$migrations migration(s)") + ": " +
             "$errors error(s), $warnings warning(s).\n" +
             // The mode decides the generated types, so a build log must say which ran.
             (nullability?.let { "Nullability: $it.\n" } ?: "")

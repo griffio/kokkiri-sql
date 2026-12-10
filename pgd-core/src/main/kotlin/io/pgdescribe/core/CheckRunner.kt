@@ -53,8 +53,15 @@ public data class ProjectAnalysis(
  */
 public object ProjectAnalyzer {
 
-    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
-    public fun analyze(config: CheckConfig, log: (String) -> Unit = {}): ProjectAnalysis {
+    public fun analyze(config: CheckConfig, log: (String) -> Unit = {}): ProjectAnalysis =
+        analyze(config, log, sources = null)
+
+    internal fun analyze(
+        config: CheckConfig,
+        log: (String) -> Unit,
+        sources: QuerySources?,
+        signatureTypes: MutableMap<String, SignatureTypes>? = null,
+    ): ProjectAnalysis {
         val diagnostics = mutableListOf<Diagnostic>()
 
         if (!config.migrationsDir.isDirectory()) {
@@ -87,48 +94,8 @@ public object ProjectAnalyzer {
             )
         }
 
-        val queryFiles = if (config.queriesDir.isDirectory()) {
-            config.queriesDir.walk()
-                .filter { it.isRegularFile() && it.extension.equals("sql", ignoreCase = true) }
-                .sortedBy { it.toString() }
-                .toList()
-        } else {
-            emptyList()
-        }
-        if (queryFiles.isEmpty()) {
-            diagnostics += Diagnostic(
-                severity = Severity.WARNING,
-                code = Diagnostic.NO_QUERIES,
-                file = config.queriesDir.toString(),
-                line = 1,
-                message = "No .sql query files found.",
-                hint = "Add one, e.g. queries/users.sql with a `-- name: FindUser :one` header.",
-            )
-        }
-
-        val queries = mutableListOf<ParsedQuery>()
-        val names = mutableMapOf<String, ParsedQuery>()
-        for (file in queryFiles) {
-            val parsed = QueryParser.parseFile(file)
-            diagnostics += parsed.diagnostics
-            for (query in parsed.queries) {
-                val first = names.putIfAbsent(query.name, query)
-                if (first == null) {
-                    queries += query
-                } else {
-                    diagnostics += Diagnostic(
-                        severity = Severity.ERROR,
-                        code = Diagnostic.DUPLICATE_QUERY_NAME,
-                        file = query.file.toString(),
-                        line = query.headerLine,
-                        query = query.name,
-                        message = "Duplicate query name '${query.name}'.",
-                        detail = "First declared at ${first.file}:${first.headerLine}.",
-                        hint = "Query names must be unique across all SQL files. Rename one of them.",
-                    )
-                }
-            }
-        }
+        val (queries, queryDiagnostics) = sources ?: readQuerySources(config.queriesDir)
+        diagnostics += queryDiagnostics
 
         val parser = when (config.nullability) {
             NullabilityMode.CONSERVATIVE -> null
@@ -193,10 +160,16 @@ public object ProjectAnalyzer {
                     catalog = PgCatalog.read(connection)
 
                     val analyzer = QueryAnalyzer(connection, parser)
+                    val signatureReader = signatureTypes?.let { SignatureTypeReader(connection) }
                     for (query in queries) {
                         val analysis = analyzer.analyze(query)
                         diagnostics += analysis.diagnostics
-                        analysis.analyzed?.let { analyzed += it }
+                        analysis.analyzed?.let {
+                            analyzed += it
+                            if (signatureReader != null && analysis.diagnostics.none { it.code == Diagnostic.UNRESOLVED_PARAM }) {
+                                signatureTypes[query.name] = signatureReader.read(it)
+                            }
+                        }
                     }
                 }
             } finally {
@@ -213,6 +186,53 @@ public object ProjectAnalyzer {
             nullability = nullability,
         )
     }
+}
+
+internal data class QuerySources(val queries: List<ParsedQuery>, val diagnostics: List<Diagnostic>)
+
+@OptIn(kotlin.io.path.ExperimentalPathApi::class)
+internal fun readQuerySources(dir: Path): QuerySources {
+    val queryFiles = if (dir.isDirectory()) {
+        dir.walk()
+            .filter { it.isRegularFile() && it.extension.equals("sql", ignoreCase = true) }
+            .sortedBy { it.toString() }
+            .toList()
+    } else {
+        emptyList()
+    }
+    val diagnostics = mutableListOf<Diagnostic>()
+    if (queryFiles.isEmpty()) {
+        diagnostics += Diagnostic(
+            severity = Severity.WARNING,
+            code = Diagnostic.NO_QUERIES,
+            file = dir.toString(),
+            line = 1,
+            message = "No .sql query files found.",
+            hint = "Add one, e.g. queries/users.sql with a `-- name: FindUser :one` header.",
+        )
+    }
+
+    val names = linkedMapOf<String, ParsedQuery>()
+    for (file in queryFiles) {
+        val parsed = QueryParser.parseFile(file)
+        diagnostics += parsed.diagnostics
+        for (query in parsed.queries) {
+            val first = names.putIfAbsent(query.name, query)
+            if (first != null) {
+                diagnostics += Diagnostic(
+                    severity = Severity.ERROR,
+                    code = Diagnostic.DUPLICATE_QUERY_NAME,
+                    file = query.file.toString(),
+                    line = query.headerLine,
+                    query = query.name,
+                    message = "Duplicate query name '${query.name}'.",
+                    detail = "First declared at ${first.file}:${first.headerLine}.",
+                    hint = "Query names must be unique across all SQL files. Rename one of them.",
+                )
+            }
+        }
+    }
+    return QuerySources(names.values.toList(), diagnostics)
 }
 
 /** `pgd check`: validate the SQL and generated Kotlin, without writing outputs. */

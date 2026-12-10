@@ -43,10 +43,10 @@ still an open decision — see [docs/PLAN.md](docs/PLAN.md) §17.
   Kotlin signatures and handles the JDBC bindings and row mapping. Gradle
   brings the same analysis into the build, where the Kotlin compiler checks
   the call sites against the generated signatures.
-- **The same CLI can check a rolling deploy.** `pgd check --queries` can describe
-  the deployed release's SQL against the proposed migrations. An agent can
-  catch a removed column still used by a running instance even when the new
-  queries pass against the new schema. [See the rolling-deploy example](#checking-a-migration-against-code-that-is-already-deployed).
+- **The same CLI can check a rolling deploy.** `pgd compat` compares the
+  deployed release's query signatures before and after proposed migrations.
+  `pgd check --queries` can check those queries against the candidate schema.
+  [See the rolling-deploy example](#checking-a-migration-against-code-that-is-already-deployed).
 
 ## Quick start
 
@@ -154,6 +154,7 @@ and help. The CLI keeps progress and incidental logs on stderr.
 | `ok` | `true` if the invocation succeeded. |
 | `migrationsApplied`, `queriesChecked` | The counts from analysis, or `0` when no analysis report was available. |
 | `diagnostics` | An array of project diagnostics, or `[]` if none were reported. Each diagnostic has `severity`, `code`, `file`, `line`, and `message`, with nullable `column`, `query`, `sqlState`, `detail`, and `hint`. Lines and columns are 1-based. |
+| `deployedMigrationsApplied` | The number of deployed migrations applied by `compat`. For that command `migrationsApplied` counts the candidate migrations. |
 | `nullability` | The effective analysis mode, or `null` when unavailable. |
 | `written` | Paths reported by `generate`, or `null` when unavailable or inapplicable. |
 | `databasesDropped` | The number of databases dropped by a successful `clean`, or `null`. |
@@ -188,6 +189,33 @@ them, so a migration that would break running code fails the build:
 ```
 ../deployed/db/queries/users.sql:3:23: error [PGD1001] FindActiveUsers: column u.display_name does not exist
 ```
+
+Use `compat` to also catch changes that PostgreSQL still accepts, such as a
+changed column type or an expanded `SELECT *`.
+
+```bash
+pgd compat --dir db --deployed-dir ../deployed/db --format json
+```
+
+`compat` describes the deployed project's queries on both schemas. It uses
+each project's migration directory and the deployed project's queries and
+nullability settings. `--queries` can override the deployed queries directory.
+
+Signature errors report the deployed query's location and a `change` object
+with string values `before` and `after` and a 1-based `position` for a parameter
+or column. Column-count changes have a `null` position. Types are compared by
+schema-qualified PostgreSQL name.
+
+| Code | Change |
+| --- | --- |
+| `PGD6001` | Parameter type |
+| `PGD6002` | Result column count |
+| `PGD6003` | Result column label at a given position |
+| `PGD6004` | Result column type at a given position |
+| `PGD6005` | A result column became nullable, or a `COPY` input began requiring a non-null value |
+| `PGD6006` | Wildcard projection warning, including `SELECT *` and `SELECT t.*` |
+
+Rejected SQL and signature errors exit `1`. Wildcard warnings alone exit `0`.
 
 The way out is the usual two-release split. First ship a release that removes
 every reference to the column, with no migration; `generate` drops the field

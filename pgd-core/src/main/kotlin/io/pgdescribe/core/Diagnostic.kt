@@ -1,5 +1,7 @@
 package io.pgdescribe.core
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /**
@@ -11,11 +13,15 @@ public const val PGD_VERSION: String = "0.5.1"
 @Serializable
 public enum class Severity { ERROR, WARNING }
 
+@Serializable
+public data class SignatureChange(val before: String, val after: String, val position: Int? = null)
+
 /**
  * A single problem found by `pgd check`, shaped to be acted on directly by a
  * human or a model: it always names a file and line, and carries a [hint]
  * phrased as an instruction whenever we can produce one.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class Diagnostic(
     val severity: Severity,
@@ -28,6 +34,8 @@ public data class Diagnostic(
     val sqlState: String? = null,
     val detail: String? = null,
     val hint: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val change: SignatureChange? = null,
 ) {
     public companion object {
         /** Postgres itself rejected the statement. */
@@ -90,9 +98,17 @@ public data class Diagnostic(
         public const val MIGRATION_FAILED: String = "PGD3001"
         public const val NO_MIGRATIONS: String = "PGD3002"
         public const val NO_QUERIES: String = "PGD3003"
+
+        public const val COMPAT_PARAMETER_TYPE: String = "PGD6001"
+        public const val COMPAT_RESULT_COUNT: String = "PGD6002"
+        public const val COMPAT_RESULT_LABEL: String = "PGD6003"
+        public const val COMPAT_RESULT_TYPE: String = "PGD6004"
+        public const val COMPAT_NULLABILITY: String = "PGD6005"
+        public const val WILDCARD_PROJECTION: String = "PGD6006"
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class CheckReport(
     val ok: Boolean,
@@ -101,6 +117,8 @@ public data class CheckReport(
     val diagnostics: List<Diagnostic>,
     /** How nullability was decided, e.g. `precise, proved with libpg_query`; null when no analysis ran. */
     val nullability: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val deployedMigrationsApplied: Int? = null,
 ) {
     val errorCount: Int get() = diagnostics.count { it.severity == Severity.ERROR }
     val warningCount: Int get() = diagnostics.count { it.severity == Severity.WARNING }

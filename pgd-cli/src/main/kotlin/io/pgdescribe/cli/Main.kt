@@ -4,6 +4,7 @@ import io.pgdescribe.core.CheckConfig
 import io.pgdescribe.core.CheckRunner
 import io.pgdescribe.core.CleanRunner
 import io.pgdescribe.core.CodeGenConfig
+import io.pgdescribe.core.CompatibilityRunner
 import io.pgdescribe.core.GenerateRunner
 import io.pgdescribe.core.PgdConfig
 import io.pgdescribe.core.SchemaRunner
@@ -20,6 +21,7 @@ pgd — verify PostgreSQL queries against your migrations, and generate Kotlin f
 
 Usage:
   pgd check [options]
+  pgd compat --deployed-dir <path> [options]
   pgd generate [options]
   pgd schema [options]
   pgd clean --url <jdbc> [--format <fmt>]
@@ -32,13 +34,18 @@ Options:
                      the database named in the URL is never migrated into.
   --queries <path>   Check these queries instead of <dir>/queries. Point it at a
                      previous release's checkout to learn whether a migration
-                     breaks the code that is already deployed.
+                     breaks the code that is already deployed. For compat, it
+                     overrides the deployed project's queries directory.
   --format <fmt>     text (default) or json
   --quiet            Suppress progress messages on stderr
   -h, --help         Show this message
 
 check and generate:
   --package <name>   Package for generated code
+
+compat:
+  --deployed-dir <path>  Deployed project directory holding pgd.toml, migrations/
+                         and queries/. Compare its queries on both schemas.
 
 generate:
   --out <path>       Output directory for generated Kotlin
@@ -65,6 +72,7 @@ private class Options {
     var format: String = "text"
     var quiet: Boolean = false
     var queries: String? = null
+    var deployedDir: String? = null
     var out: String? = null
     var packageName: String? = null
     var noSchema: Boolean = false
@@ -100,7 +108,7 @@ private class Options {
         }
 }
 
-private val COMMANDS = setOf("check", "generate", "schema", "clean")
+private val COMMANDS = setOf("check", "compat", "generate", "schema", "clean")
 private val PACKAGE = Regex("""^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$""")
 private val POSTGRES_LOGGER = Logger.getLogger("org.postgresql")
 
@@ -153,6 +161,7 @@ private fun parseOptions(args: Array<String>, command: String?): Options {
             "--dir" -> options.dir = value()
             "--url" -> options.url = value()
             "--queries" -> options.queries = value()
+            "--deployed-dir" -> options.deployedDir = value()
             "--out" -> options.out = value()
             "--package" -> options.packageName = value()
             "--format" -> options.selectFormat(value())
@@ -173,6 +182,8 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
     options.problem?.let { return output.badUsage(it) }
     if (options.help) return output.help()
     if (command == null) return output.badUsage("A command is required.")
+    if (command == "compat" && options.deployedDir == null) return output.badUsage("compat needs --deployed-dir.")
+    if (command != "compat" && options.deployedDir != null) return output.badUsage("--deployed-dir is only used by compat.")
 
     if (command == "clean") {
         val url = options.url ?: return output.badUsage("clean needs --url or PGD_URL.")
@@ -185,11 +196,26 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
         return output.invalidConfig(configProblems, root.parent, command == "generate")
     }
 
+    // Flags are relative to the shell, as in --out below.
+    val queries = options.queries?.let { Path.of(it).toAbsolutePath().normalize() }
+    if (command == "compat") {
+        val deployed = Path.of(checkNotNull(options.deployedDir)).toAbsolutePath().normalize()
+        val (deployedConfig, deployedProblems) = PgdConfig.load(deployed)
+        if (deployedProblems.any { it.severity == Severity.ERROR }) {
+            return output.invalidConfig(deployedProblems, root.parent, generate = false)
+        }
+        val deployedCheck = CheckConfig(
+            migrationsDir = deployed.resolve(deployedConfig.migrations),
+            queriesDir = queries ?: deployed.resolve(deployedConfig.queries),
+            existingUrl = options.url,
+            nullability = deployedConfig.nullability,
+        )
+        return output.checked(CompatibilityRunner.run(deployedCheck, root.resolve(fileConfig.migrations), options.log), root.parent)
+    }
+
     val checkConfig = CheckConfig(
         migrationsDir = root.resolve(fileConfig.migrations),
-        // Flags are relative to the shell, as in --out below.
-        queriesDir = options.queries?.let { Path.of(it).toAbsolutePath().normalize() }
-            ?: root.resolve(fileConfig.queries),
+        queriesDir = queries ?: root.resolve(fileConfig.queries),
         existingUrl = options.url,
         nullability = fileConfig.nullability,
     )
