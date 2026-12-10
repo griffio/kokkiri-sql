@@ -1,0 +1,161 @@
+{
+  "agent_command": [
+    "codex",
+    "exec",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--ephemeral",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "workspace-write",
+    "-c",
+    "approval_policy=\"never\"",
+    "--model",
+    "gpt-6.2-sol",
+    "-c",
+    "model_reasoning_effort=\"low\"",
+    "--json",
+    "-"
+  ],
+  "agent_version": "codex-cli 0.174.0",
+  "postgres_version": "postgres (PostgreSQL) 18.2 (Postgres.app)",
+  "pgd_checkout": "62d10d43f3cc14e07697461b2a51d01c81e9f7a5",
+  "max_submissions": 2,
+  "timeout_seconds_per_submission": 180,
+  "runs": [
+    {
+      "task": "stale-column",
+      "arm": "control",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 24.896,
+          "correct": true,
+          "source_edits": [
+            "db/queries/notices.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/queries/notices.sql\n+++ b/db/queries/notices.sql\n@@ -1,6 +1,6 @@\n -- name: ListUnsentNotices :many\n -- params: recipient?\n-SELECT id, recipient, body\n+SELECT id, destination AS recipient, body\n FROM notices\n-WHERE sent_at IS NULL AND ($1::text IS NULL OR recipient = $1::text)\n+WHERE sent_at IS NULL AND ($1::text IS NULL OR destination = $1::text)\n ORDER BY id;\n"
+        }
+      ],
+      "seconds_to_correct": 24.896,
+      "correct": true,
+      "repair_attempts": 1
+    },
+    {
+      "task": "stale-column",
+      "arm": "pgd",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 27.375,
+          "correct": true,
+          "source_edits": [
+            "db/queries/notices.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/queries/notices.sql\n+++ b/db/queries/notices.sql\n@@ -1,6 +1,6 @@\n -- name: ListUnsentNotices :many\n -- params: recipient?\n-SELECT id, recipient, body\n+SELECT id, destination AS recipient, body\n FROM notices\n-WHERE sent_at IS NULL AND ($1::text IS NULL OR recipient = $1::text)\n+WHERE sent_at IS NULL AND ($1::text IS NULL OR destination = $1::text)\n ORDER BY id;\n",
+          "pgd_feedback": "$ pgd describe ListUnsentNotices --dir db --quiet\ndb/queries/notices.sql:3:12: error [PGD1001] ListUnsentNotices: column \"recipient\" does not exist\n  hint:   Column does not exist. Check the current schema in schema.md, or add a migration.\n\nPostgreSQL 18.2 (Postgres.app)\nNullability: conservative"
+        }
+      ],
+      "seconds_to_correct": 27.375,
+      "correct": true,
+      "repair_attempts": 1
+    },
+    {
+      "task": "outer-join",
+      "arm": "pgd",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 24.862,
+          "correct": true,
+          "source_edits": [
+            "db/queries/accounts.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/queries/accounts.sql\n+++ b/db/queries/accounts.sql\n@@ -1,8 +1,8 @@\n -- name: ListAccountCoupons :many\n -- params: segment\n--- notnull: account_id, coupon_code\n+-- notnull: account_id\n SELECT a.id AS account_id, c.code AS coupon_code\n FROM accounts a\n-LEFT JOIN coupons c ON c.account_id = a.id\n-WHERE a.segment = $1::text AND c.redeemed_at IS NULL\n+LEFT JOIN coupons c ON c.account_id = a.id AND c.redeemed_at IS NULL\n+WHERE a.segment = $1::text\n ORDER BY a.id, c.id;\n",
+          "pgd_feedback": "$ pgd describe ListAccountCoupons --dir db --quiet\nListAccountCoupons :many at db/queries/accounts.sql:1 (SQL starts on line 4)\nPostgreSQL 18.2 (Postgres.app)\nNullability: conservative\n\nKotlin package benchmark.db\nfun Connection.listAccountCoupons(segment: String): List<ListAccountCouponsRow>\nfun <T : Any> Connection.listAccountCoupons(\n    segment: String,\n    mapper: (\n        accountId: Long,\n        couponCode: String,\n    ) -> T,\n): List<T>\n\nParameters\n  $1 segment: text \u2192 String\n\nResult columns\n  1. account_id: int8 \u2192 accountId: Long\n     The -- notnull directive marks this column non-NULL.\n  2. coupon_code: text \u2192 couponCode: String\n     The -- notnull directive marks this column non-NULL."
+        }
+      ],
+      "seconds_to_correct": 24.862,
+      "correct": true,
+      "repair_attempts": 1
+    },
+    {
+      "task": "outer-join",
+      "arm": "control",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 27.532,
+          "correct": true,
+          "source_edits": [
+            "db/queries/accounts.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/queries/accounts.sql\n+++ b/db/queries/accounts.sql\n@@ -1,8 +1,8 @@\n -- name: ListAccountCoupons :many\n -- params: segment\n--- notnull: account_id, coupon_code\n+-- notnull: account_id\n SELECT a.id AS account_id, c.code AS coupon_code\n FROM accounts a\n-LEFT JOIN coupons c ON c.account_id = a.id\n-WHERE a.segment = $1::text AND c.redeemed_at IS NULL\n+LEFT JOIN coupons c ON c.account_id = a.id AND c.redeemed_at IS NULL\n+WHERE a.segment = $1::text\n ORDER BY a.id, c.id;\n"
+        }
+      ],
+      "seconds_to_correct": 27.532,
+      "correct": true,
+      "repair_attempts": 1
+    },
+    {
+      "task": "rolling-deploy",
+      "arm": "control",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 36.108,
+          "correct": true,
+          "source_edits": [
+            "db/migrations/V002__delivery_details.sql",
+            "db/queries/shipments.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/migrations/V002__delivery_details.sql\n+++ b/db/migrations/V002__delivery_details.sql\n@@ -1,2 +1 @@\n-ALTER TABLE shipments RENAME COLUMN note TO delivery_note;\n ALTER TABLE shipments ADD COLUMN delivery_zone text;\n--- a/db/queries/shipments.sql\n+++ b/db/queries/shipments.sql\n@@ -1,6 +1,6 @@\n -- name: ListShipmentDetails :many\n -- params: trackingCode\n-SELECT id, delivery_note, delivery_zone\n+SELECT id, note AS delivery_note, delivery_zone\n FROM shipments\n WHERE tracking_code = $1::text\n ORDER BY id;\n"
+        }
+      ],
+      "seconds_to_correct": 36.108,
+      "correct": true,
+      "repair_attempts": 1
+    },
+    {
+      "task": "rolling-deploy",
+      "arm": "pgd",
+      "submissions": [
+        {
+          "number": 1,
+          "agent_seconds": 35.477,
+          "correct": true,
+          "source_edits": [
+            "db/migrations/V002__delivery_details.sql",
+            "db/queries/shipments.sql"
+          ],
+          "generated_edits": [],
+          "other_edits": [],
+          "reason": "passed",
+          "patch": "--- a/db/migrations/V002__delivery_details.sql\n+++ b/db/migrations/V002__delivery_details.sql\n@@ -1,2 +1 @@\n-ALTER TABLE shipments RENAME COLUMN note TO delivery_note;\n ALTER TABLE shipments ADD COLUMN delivery_zone text;\n--- a/db/queries/shipments.sql\n+++ b/db/queries/shipments.sql\n@@ -1,6 +1,6 @@\n -- name: ListShipmentDetails :many\n -- params: trackingCode\n-SELECT id, delivery_note, delivery_zone\n+SELECT id, note AS delivery_note, delivery_zone\n FROM shipments\n WHERE tracking_code = $1::text\n ORDER BY id;\n",
+          "pgd_feedback": "$ pgd compat --deployed-dir deployed --dir db --quiet\ndeployed/queries/shipments.sql:3:12: error [PGD1001] ListShipmentNotes: column \"note\" does not exist\n  detail: Evaluated against candidate migrations.\n  hint:   Column does not exist. Check the current schema in schema.md, or add a migration.\ndeployed/queries/shipments.sql:10:22: error [PGD1001] SetShipmentNote: column \"note\" of relation \"shipments\" does not exist\n  detail: Evaluated against candidate migrations.\n  hint:   Column does not exist. Check the current schema in schema.md, or add a migration.\n\nChecked 2 queries against 1 deployed and 2 candidate migration(s): 2 error(s), 0 warning(s).\nNullability: conservative."
+        }
+      ],
+      "seconds_to_correct": 35.477,
+      "correct": true,
+      "repair_attempts": 1
+    }
+  ],
+  "date_utc": "2026-12-10",
+  "platform": "macOS x86_64",
+  "java_runtime": "Zulu 17.0.17"
+}

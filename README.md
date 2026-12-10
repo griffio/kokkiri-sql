@@ -48,6 +48,9 @@ still an open decision — see [docs/PLAN.md](docs/PLAN.md) §17.
   `pgd check --queries` can check those queries against the candidate schema.
   [See the rolling-deploy example](#checking-a-migration-against-code-that-is-already-deployed).
 
+The [SQL repair benchmark](benchmark/README.md) compares agent repairs with and
+without `pgd` feedback using PostgreSQL fixtures and behavioral tests.
+
 ## Quick start
 
 ### Install from GitHub Releases
