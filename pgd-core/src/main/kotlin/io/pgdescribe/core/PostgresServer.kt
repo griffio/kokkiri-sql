@@ -54,13 +54,12 @@ public class ExistingPostgresServer(private val templateUrl: String) : PostgresS
 
     private val match = URL.matchEntire(templateUrl)
         ?: throw IllegalArgumentException(
-            "Cannot parse '$templateUrl' as a JDBC URL. " +
-                "Expected the form jdbc:postgresql://host:port/database?user=...",
+            "Invalid PostgreSQL JDBC URL. Expected the form jdbc:postgresql://host:port/database?user=...",
         )
 
     override val adminDatabase: String = match.groupValues[2].ifEmpty { "postgres" }
 
-    override val description: String = "existing Postgres at ${match.groupValues[1]}"
+    override val description: String = "existing Postgres at ${match.groupValues[1].substringAfterLast('@')}"
     override val persistent: Boolean = true
 
     override fun urlFor(database: String): String =

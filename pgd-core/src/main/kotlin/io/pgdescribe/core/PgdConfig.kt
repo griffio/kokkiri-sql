@@ -4,6 +4,7 @@ import java.nio.file.Path
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.readText
 import org.tomlj.Toml
+import org.tomlj.TomlPosition
 import org.tomlj.TomlTable
 
 /**
@@ -62,11 +63,12 @@ public data class PgdConfig(
             val file = directory.resolve(FILE_NAME)
             if (!file.isRegularFile()) return PgdConfig() to emptyList()
 
-            fun problem(message: String, hint: String, line: Int = 1) = Diagnostic(
+            fun problem(message: String, hint: String, position: TomlPosition? = null) = Diagnostic(
                 severity = Severity.ERROR,
                 code = Diagnostic.CONFIG_ERROR,
                 file = file.toString(),
-                line = line,
+                line = position?.line() ?: 1,
+                column = position?.column(),
                 message = message,
                 hint = hint,
             )
@@ -81,7 +83,7 @@ public data class PgdConfig(
                     problem(
                         message = error.message ?: "Invalid TOML.",
                         hint = "Fix the TOML syntax in $FILE_NAME.",
-                        line = error.position().line(),
+                        position = error.position(),
                     )
                 }
             }
@@ -97,6 +99,7 @@ public data class PgdConfig(
                     diagnostics += problem(
                         "$key must be a string.",
                         "For example: $key = \"${default}\".",
+                        parsed.inputPositionOf(key),
                     )
                     default
                 }
@@ -107,13 +110,21 @@ public data class PgdConfig(
                 diagnostics += problem(
                     "'$packageName' is not a valid Kotlin package name.",
                     "Use dot-separated identifiers, e.g. package = \"com.example.db\".",
+                    parsed.inputPositionOf("package"),
                 )
             }
 
             val aliases = mutableMapOf<String, String>()
             // Explicit types throughout: tomlj carries checkerframework annotations
             // Kotlin cannot see, and inferring through them is an error in 2.4.
-            val types: TomlTable? = parsed.getTable("types")
+            val types: TomlTable? = if (parsed.isTable("types")) parsed.getTable("types") else null
+            if (types == null && parsed.contains("types")) {
+                diagnostics += problem(
+                    "types must be a table.",
+                    "Use a [types] section containing type mappings, e.g. citext = \"text\".",
+                    parsed.inputPositionOf("types"),
+                )
+            }
             if (types != null) {
                 for (key in types.keySet()) {
                     val path = listOf(key)
@@ -122,6 +133,7 @@ public data class PgdConfig(
                         diagnostics += problem(
                             "[types] $key must be a string naming another Postgres type.",
                             "For example: $key = \"text\".",
+                            types.inputPositionOf(path),
                         )
                     } else {
                         aliases[key.lowercase()] = value.lowercase()
@@ -135,6 +147,7 @@ public data class PgdConfig(
                 diagnostics += problem(
                     "'$nullabilityName' is not a nullability mode.",
                     "Use one of ${NullabilityMode.names}.",
+                    parsed.inputPositionOf("nullability"),
                 )
             }
 

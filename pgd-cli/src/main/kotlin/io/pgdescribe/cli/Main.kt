@@ -6,21 +6,23 @@ import io.pgdescribe.core.CleanRunner
 import io.pgdescribe.core.CodeGenConfig
 import io.pgdescribe.core.GenerateRunner
 import io.pgdescribe.core.PgdConfig
-import io.pgdescribe.core.Reporters
 import io.pgdescribe.core.SchemaRunner
 import io.pgdescribe.core.Severity
 import java.nio.file.Path
+import java.sql.SQLException
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlin.io.path.isDirectory
 import kotlin.system.exitProcess
 
-private const val USAGE = """
+internal val USAGE = """
 pgd — verify PostgreSQL queries against your migrations, and generate Kotlin for them.
 
 Usage:
   pgd check [options]
   pgd generate [options]
   pgd schema [options]
-  pgd clean --url <jdbc>
+  pgd clean --url <jdbc> [--format <fmt>]
 
 Options:
   --dir <path>       Project directory holding migrations/, queries/ and pgd.toml
@@ -54,8 +56,8 @@ Settings also come from pgd.toml in the project directory; flags win over the fi
 Exit codes:
   0  no errors
   1  errors found
-  2  bad usage or internal failure
-"""
+  2  bad usage, environment or internal failure
+""".trim()
 
 private class Options {
     var dir: String? = null
@@ -66,6 +68,20 @@ private class Options {
     var out: String? = null
     var packageName: String? = null
     var noSchema: Boolean = false
+    var help: Boolean = false
+    var problem: String? = null
+
+    fun reject(message: String) {
+        if (problem == null) problem = message
+    }
+
+    fun selectFormat(value: String?) {
+        when (value) {
+            "text", "json" -> format = value
+            null -> Unit // The parser already recorded a missing value.
+            else -> reject("--format must be text or json.")
+        }
+    }
 
     val root: Path
         get() {
@@ -85,65 +101,88 @@ private class Options {
 }
 
 private val COMMANDS = setOf("check", "generate", "schema", "clean")
+private val PACKAGE = Regex("""^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$""")
+private val POSTGRES_LOGGER = Logger.getLogger("org.postgresql")
 
 public fun main(args: Array<String>) {
-    if (args.isEmpty() || args[0] in setOf("-h", "--help", "help")) {
-        println(USAGE.trim())
-        exitProcess(if (args.isEmpty()) 2 else 0)
-    }
+    val command = args.firstOrNull()?.takeUnless { it.startsWith('-') }
+    val options = parseOptions(args, command)
+    val stdout = System.out
+    val json = options.format == "json"
+    if (json) System.setOut(System.err)
+    val output = CliOutput(stdout, json)
 
-    val command = args[0]
-    if (command !in COMMANDS) {
-        System.err.println("Unknown command '$command'.\n")
-        System.err.println(USAGE.trim())
-        exitProcess(2)
-    }
+    // pgjdbc can log complete JDBC URLs, including credentials, when parsing fails.
+    POSTGRES_LOGGER.level = Level.OFF
 
+    val exitCode = try {
+        runCommand(command, options, output)
+    } catch (e: SQLException) {
+        // Driver and server error messages can echo credentials, even when the URL was valid.
+        output.failed(
+            "PostgreSQL operation failed. Check the server, connection settings and database permissions.",
+            sqlState = e.sqlState,
+        )
+    } catch (e: Exception) {
+        output.failed(e.message ?: e.javaClass.simpleName)
+    }
+    exitProcess(exitCode)
+}
+
+private fun parseOptions(args: Array<String>, command: String?): Options {
     val options = Options()
-    val rest = args.drop(1)
-    var i = 0
-    while (i < rest.size) {
-        val arg = rest[i]
-        val value = { rest.getOrNull(++i) ?: fail("$arg needs a value") }
+    options.help = command == "help"
+    if (command != null && command !in COMMANDS && !options.help) {
+        options.reject("Unknown command '$command'.")
+    }
+
+    // Continue after a usage error so --format can still select the report format.
+    var i = if (command == null) 0 else 1
+    while (i < args.size) {
+        val arg = args[i++]
+        fun value(): String? {
+            val next = args.getOrNull(i)
+            if (next == null || next.startsWith("--") || next == "-h") {
+                options.reject("$arg needs a value.")
+                return null
+            }
+            i++
+            return next
+        }
         when (arg) {
             "--dir" -> options.dir = value()
             "--url" -> options.url = value()
             "--queries" -> options.queries = value()
-            "--format" -> options.format = value()
-            "--quiet" -> options.quiet = true
             "--out" -> options.out = value()
             "--package" -> options.packageName = value()
+            "--format" -> options.selectFormat(value())
+            "--quiet" -> options.quiet = true
             "--no-schema" -> options.noSchema = true
-            else -> fail("Unknown option '$arg'")
+            "-h", "--help" -> options.help = true
+            else -> if (arg.startsWith("--format=")) {
+                options.selectFormat(arg.substringAfter('='))
+            } else {
+                options.reject("Unknown option '${arg.substringBefore('=')}'.")
+            }
         }
-        i++
     }
-    if (options.format !in setOf("text", "json")) fail("--format must be text or json, not '${options.format}'")
+    return options
+}
+
+private fun runCommand(command: String?, options: Options, output: CliOutput): Int {
+    options.problem?.let { return output.badUsage(it) }
+    if (options.help) return output.help()
+    if (command == null) return output.badUsage("A command is required.")
 
     if (command == "clean") {
-        val url = options.url ?: fail("clean needs --url (or PGD_URL); an embedded server has nothing to clean")
-        exitProcess(
-            try {
-                val dropped = CleanRunner.run(url) { message -> if (!options.quiet) println(message) }
-                println("Dropped $dropped database(s).")
-                0
-            } catch (e: Exception) {
-                System.err.println("pgd: ${e.message ?: e::class.simpleName}")
-                2
-            },
-        )
+        val url = options.url ?: return output.badUsage("clean needs --url or PGD_URL.")
+        return output.cleaned(CleanRunner.run(url, options.log))
     }
 
     val root = options.root
-    val (fileConfig, configProblems) = try {
-        PgdConfig.load(root)
-    } catch (e: Exception) {
-        System.err.println("pgd: could not read ${PgdConfig.FILE_NAME}: ${e.message ?: e::class.simpleName}")
-        exitProcess(2)
-    }
+    val (fileConfig, configProblems) = PgdConfig.load(root)
     if (configProblems.any { it.severity == Severity.ERROR }) {
-        print(Reporters.toText(configProblems, root.parent))
-        exitProcess(1)
+        return output.invalidConfig(configProblems, root.parent, command == "generate")
     }
 
     val checkConfig = CheckConfig(
@@ -156,55 +195,26 @@ public fun main(args: Array<String>) {
     )
     val codegen = CodeGenConfig(options.packageName ?: fileConfig.packageName, fileConfig.typeAliases)
     if (command != "schema" && !PACKAGE.matches(codegen.packageName)) {
-        fail("'${codegen.packageName}' is not a valid Kotlin package name")
+        return output.badUsage("'${codegen.packageName}' is not a valid Kotlin package name.")
     }
 
-    exitProcess(
-        try {
-            when (command) {
-                "check" -> {
-                    val report = CheckRunner.run(checkConfig, codegen, options.log)
-                    emit(options, root, Reporters.toJson(report), Reporters.toText(report, root.parent))
-                    if (report.ok) 0 else 1
-                }
-
-                "schema" -> {
-                    val out = options.out?.let { Path.of(it).toAbsolutePath().normalize() } ?: root
-                    val report = SchemaRunner.run(checkConfig, out, options.log)
-                    emit(options, root, Reporters.toJson(report), Reporters.toText(report, root.parent))
-                    if (report.ok) 0 else 1
-                }
-
-                else -> {
-                    val report = GenerateRunner.run(
-                        config = checkConfig,
-                        codegen = codegen,
-                        // Flags are relative to the shell; pgd.toml paths are
-                        // relative to pgd.toml, as config files usually are.
-                        outputDir = options.out?.let { Path.of(it).toAbsolutePath().normalize() }
-                            ?: root.resolve(fileConfig.output).normalize(),
-                        schemaDir = if (options.noSchema) null else root,
-                        log = options.log,
-                    )
-                    emit(options, root, Reporters.toJson(report), Reporters.toText(report, root.parent))
-                    if (report.ok) 0 else 1
-                }
-            }
-        } catch (e: Exception) {
-            System.err.println("pgd: ${e.message ?: e::class.simpleName}")
-            2
-        },
-    )
-}
-
-private fun emit(options: Options, root: Path, json: String, text: String) {
-    print(if (options.format == "json") "$json\n" else text)
-}
-
-private val PACKAGE = Regex("""^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$""")
-
-private fun fail(message: String): Nothing {
-    System.err.println("pgd: $message\n")
-    System.err.println(USAGE.trim())
-    exitProcess(2)
+    return when (command) {
+        "check" -> output.checked(CheckRunner.run(checkConfig, codegen, options.log), root.parent)
+        "schema" -> {
+            val out = options.out?.let { Path.of(it).toAbsolutePath().normalize() } ?: root
+            output.checked(SchemaRunner.run(checkConfig, out, options.log), root.parent)
+        }
+        else -> {
+            val report = GenerateRunner.run(
+                config = checkConfig,
+                codegen = codegen,
+                // Flags are relative to the shell; pgd.toml paths are relative to pgd.toml.
+                outputDir = options.out?.let { Path.of(it).toAbsolutePath().normalize() }
+                    ?: root.resolve(fileConfig.output).normalize(),
+                schemaDir = if (options.noSchema) null else root,
+                log = options.log,
+            )
+            output.generated(report, root.parent)
+        }
+    }
 }

@@ -142,8 +142,31 @@ db/queries/users.sql:10: error [PGD1002] RenameUser: Query 'RenameUser' is decla
   hint:   Add a RETURNING clause, or change the tag to :exec or :execrows.
 ```
 
-`--format json` emits the same thing as structured data. Exit code is 0 for
-clean, 1 for errors, 2 for bad usage.
+### JSON report contract
+
+`--format json` (also `--format=json`) writes one UTF-8 JSON object to stdout,
+followed by a newline. This applies to successful commands, failed commands,
+and help. The CLI keeps progress and incidental logs on stderr.
+
+| Field | Value |
+| --- | --- |
+| `reportVersion` | `1`. New fields may be added within this version. |
+| `ok` | `true` if the invocation succeeded. |
+| `migrationsApplied`, `queriesChecked` | The counts from analysis, or `0` when no analysis report was available. |
+| `diagnostics` | An array of project diagnostics, or `[]` if none were reported. Each diagnostic has `severity`, `code`, `file`, `line`, and `message`, with nullable `column`, `query`, `sqlState`, `detail`, and `hint`. Lines and columns are 1-based. |
+| `nullability` | The effective analysis mode, or `null` when unavailable. |
+| `written` | Paths reported by `generate`, or `null` when unavailable or inapplicable. |
+| `databasesDropped` | The number of databases dropped by a successful `clean`, or `null`. |
+| `help` | The usage text when help is requested, or `null`. |
+| `failure` | `null` on success. On failure, an object with a `category` and nullable `message` and `sqlState` fields. |
+
+| `failure.category` | Meaning | Exit code |
+| --- | --- | --- |
+| `validation` | Fix project inputs using `diagnostics`, including malformed `pgd.toml`, rejected SQL, and Kotlin generation errors. | `1` |
+| `usage` | Fix the command or flags using `failure.message`. | `2` |
+| `environment` | Check server availability, connection settings, or other runtime dependencies. Unexpected internal failures also use this category. PostgreSQL connection failures include SQLSTATE when available and omit credentials. | `2`, or `1` when reported as a project diagnostic (`PGD5002` for an unavailable parser) |
+
+Successful invocations exit `0`.
 
 ### Checking a migration against code that is already deployed
 
