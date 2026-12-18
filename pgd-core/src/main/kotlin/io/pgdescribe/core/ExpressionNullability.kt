@@ -14,17 +14,22 @@ import kotlinx.serialization.json.jsonPrimitive
  * every such column is nullable and needs a hand-written `-- notnull:`. Some of
  * them are non-null by definition in SQL, and the parse tree says which:
  *
- * - `count(...)` without `OVER`, which counts zero rows as 0, not NULL;
+ * - a catalog-confirmed built-in `count(...)` without `OVER`, which counts
+ *   zero rows as 0, not NULL;
  * - `EXISTS (...)`, `ARRAY(...)`, `IS [NOT] NULL` and `IS [NOT] TRUE`-style tests;
  * - a scalar subquery whose only target is `count(...)` and which has no
  *   `GROUP BY`, `HAVING`, `LIMIT` or `OFFSET`, so it always yields one row;
- * - a non-NULL literal, and a cast of anything proven here;
+ * - a non-NULL literal;
  * - `COALESCE` with at least one argument proven here;
- * - `+`, `-` and `*` over operands proven here — this assumes the operator
- *   is a built-in one, which never returns NULL for non-NULL input;
+ * - `+`, `-` and `*` over operands proven here when catalog resolution confirms
+ *   the built-in strict operator; casts are left unproven without type-level
+ *   evidence that the selected cast cannot return NULL;
  * - a column of a CTE or subquery that is not on the nullable side of an
  *   outer join, nor grouped by `ROLLUP`/`CUBE`/`GROUPING SETS`, whose own
- *   expression is proven here.
+ *   expression is proven here;
+ * - built-in `string_agg` (text or bytea) or `array_agg` over a direct NOT NULL
+ *   base-table column in an ordinary, nonempty GROUP BY. FILTER and grouping
+ *   sets invalidate that guarantee.
  *
  * Anything else is "not proven", never "nullable": the caller falls back to
  * the catalog and the outer-join rule, so this can only remove a `?`.
@@ -43,10 +48,13 @@ internal object ExpressionNullability {
      * columns the target list describes; null when it cannot be matched
      * positionally.
      */
-    fun analyze(statement: JsonObject): Pair<Map<Int, String>, Int>? {
+    fun analyze(
+        statement: JsonObject,
+        catalog: NullabilityCatalog? = null,
+    ): Pair<Map<Int, String>, Int>? {
         val select = statement.node("SelectStmt") ?: return null
         val targets = select.plainTargets() ?: return null
-        val scope = Scope.of(select, emptyMap())
+        val scope = Scope.of(select, emptyMap(), catalog)
         val proven = targets.mapIndexedNotNull { index, target ->
             target["val"]?.let { scope.proof(it, 0) }?.let { index + 1 to it }
         }.toMap()
@@ -60,6 +68,11 @@ internal object ExpressionNullability {
         /** On the nullable side of an outer join in this scope. */
         val nullable: Boolean,
         val ctes: Map<String, JsonObject>,
+        /** Set only for a direct RangeVar that is not a CTE reference. */
+        val schema: String? = null,
+        val relation: String? = null,
+        /** A range-table column alias changes the names we would need to look up. */
+        val hasColumnAliases: Boolean = false,
     )
 
     /** One `SELECT`'s view of the names it can resolve. */
@@ -67,20 +80,26 @@ internal object ExpressionNullability {
         /** Range entries by alias, or by name when unaliased. Null marks a name used twice. */
         private val from: Map<String, Source?>,
         private val groupingSets: Boolean,
+        private val ordinaryNonemptyGroupBy: Boolean,
+        private val catalog: NullabilityCatalog?,
     ) {
 
         fun proof(element: JsonElement, depth: Int): String? {
             if (depth > MAX_DEPTH) return null
             val (kind, node) = (element as? JsonObject)?.single() ?: return null
             return when (kind) {
-                "TypeCast" -> node["arg"]?.let { proof(it, depth + 1) }
                 "A_Const" -> if (node.flag("isnull") != true) "The value is a non-NULL literal." else null
-                "FuncCall" -> if (isCount(node)) "count(...) returns zero when it counts no rows." else null
+                "FuncCall" -> when {
+                    isCount(node, catalog) -> "count(...) returns zero when it counts no rows."
+                    provesStringAgg(node) -> "Built-in string_agg receives a NOT NULL base-table text column in an ordinary nonempty GROUP BY, so every group contributes a non-NULL value."
+                    provesArrayAgg(node) -> "Built-in array_agg receives a NOT NULL base-table column in an ordinary nonempty GROUP BY, so every group contributes at least one value."
+                    else -> null
+                }
                 "NullTest", "BooleanTest" -> "The test always returns TRUE or FALSE."
                 "SubLink" -> when (node.text("subLinkType")) {
                     "EXISTS_SUBLINK" -> "EXISTS always returns TRUE or FALSE."
                     "ARRAY_SUBLINK" -> "ARRAY(...) returns an empty array when its subquery has no rows."
-                    "EXPR_SUBLINK" -> if (isCountSubquery(node["subselect"])) {
+                    "EXPR_SUBLINK" -> if (isCountSubquery(node["subselect"], catalog)) {
                         "The scalar count subquery always returns a single row with a non-NULL count."
                     } else null
                     // ANY, ALL and row comparisons yield NULL when a NULL is compared.
@@ -90,16 +109,29 @@ internal object ExpressionNullability {
                 "CoalesceExpr" -> if (node.list("args").any { proof(it, depth + 1) != null }) {
                     "COALESCE has an argument proven non-NULL."
                 } else null
+                "CaseExpr" -> {
+                    val branches = node.list("args").all { branch ->
+                        (branch as? JsonObject)?.node("CaseWhen")?.get("result")?.let {
+                            proof(it, depth + 1) != null
+                        } == true
+                    }
+                    val otherwise = node["defresult"]
+                    if (branches && otherwise != null && proof(otherwise, depth + 1) != null) {
+                        "Every CASE result, including ELSE, is proven non-NULL."
+                    } else null
+                }
                 "A_Expr" -> {
-                    val operator = node.list("name").singleOrNull()?.string()
+                    val operatorNames = node.list("name").map { it.string() ?: return null }
+                    val operator = operatorNames.lastOrNull()
                     val left = node["lexpr"]
                     val right = node["rexpr"]
                     val proven = node.text("kind") == "AEXPR_OP" &&
                         operator in ARITHMETIC &&
+                        isBuiltinArithmeticOperator(operatorNames, catalog) &&
                         right != null && proof(right, depth + 1) != null &&
                         // A unary minus has no left operand.
                         (left == null || proof(left, depth + 1) != null)
-                    if (proven) "The operands of $operator are proven non-NULL, assuming the built-in operator." else null
+                    if (proven) "The operands of PostgreSQL's built-in $operator operator are proven non-NULL." else null
                 }
 
                 "ColumnRef" -> column(node, depth)
@@ -117,15 +149,80 @@ internal object ExpressionNullability {
                 else -> return null
             }
             if (source.nullable) return null
-            val select = source.select ?: return null
+            val select = source.select
+            if (select == null) {
+                if (source.hasColumnAliases || source.relation == null || isRelationAmbiguous(source)) return null
+                val base = catalog?.baseColumn(source.schema, source.relation, name) ?: return null
+                return if (base.relationKind in setOf("r", "p") && base.notNull) {
+                    "Base table column ${source.relation}.$name has a NOT NULL constraint and is not null-extended."
+                } else null
+            }
             val targets = select.plainTargets() ?: return null
             val target = targets.filter { outputName(it) == name }.singleOrNull() ?: return null
             val expression = target["val"] ?: return null
-            return of(select, source.ctes).proof(expression, depth + 1)
+            return of(select, source.ctes, catalog).proof(expression, depth + 1)
         }
 
+        /** Narrow aggregate proof with catalog-backed input and function resolution. */
+        private fun provesStringAgg(node: JsonObject): Boolean {
+            return groupedAggregateInput(node, "string_agg", expectedArgumentCount = 2) != null
+        }
+
+        private fun provesArrayAgg(node: JsonObject): Boolean =
+            groupedAggregateInput(node, "array_agg", expectedArgumentCount = 1) != null
+
+        private fun groupedAggregateInput(
+            node: JsonObject,
+            aggregateName: String,
+            expectedArgumentCount: Int,
+        ): NullabilityCatalog.BaseColumn? {
+            val metadata = catalog ?: return null
+            if (!ordinaryNonemptyGroupBy || node["over"] != null || node["agg_filter"] != null) return null
+            val functionName = node.list("funcname").map { it.string() ?: return null }
+            val args = node.list("args")
+            if (args.size != expectedArgumentCount) return null
+            val input = (args.firstOrNull() as? JsonObject)?.node("ColumnRef") ?: return null
+            val direct = directBaseColumn(input) ?: return null
+            if (direct.source.nullable || direct.source.hasColumnAliases || isRelationAmbiguous(direct.source)) return null
+            val relation = direct.source.relation ?: return null
+            val base = metadata.baseColumn(direct.source.schema, relation, direct.column) ?: return null
+            if (base.relationKind !in setOf("r", "p") || !base.notNull) return null
+            val inputType = if (aggregateName == "string_agg") {
+                if (base.typeSchema != "pg_catalog" || base.typeName !in setOf("text", "bytea")) return null
+                base.typeName
+            } else null
+            if (!isBuiltinAggregate(functionName, aggregateName, metadata, inputType)) return null
+            return base
+        }
+
+        private data class DirectColumn(val source: Source, val column: String)
+
+        private fun directBaseColumn(node: JsonObject): DirectColumn? {
+            val fields = node.list("fields").map { it.string() ?: return null }
+            val (source, column) = when (fields.size) {
+                1 -> (from.values.singleOrNull() ?: return null) to fields[0]
+                2 -> (from[fields[0]] ?: return null) to fields[1]
+                else -> return null
+            }
+            if (source.select != null || source.relation == null) return null
+            return DirectColumn(source, column)
+        }
+
+        /**
+         * pgjdbc reports a base relation, not its range-table alias. Keep the
+         * existing conservative rule when the same relation occurs on both
+         * sides of an outer join, since that metadata cannot identify the arm.
+         */
+        private fun isRelationAmbiguous(source: Source): Boolean = from.values
+            .filterNotNull()
+            .any { it !== source && it.relation == source.relation && (it.nullable || source.nullable) }
+
         companion object {
-            fun of(select: JsonObject, outerCtes: Map<String, JsonObject>): Scope {
+            fun of(
+                select: JsonObject,
+                outerCtes: Map<String, JsonObject>,
+                catalog: NullabilityCatalog?,
+            ): Scope {
                 val ctes = HashMap(outerCtes)
                 select.node("withClause")?.list("ctes")?.forEach { cte ->
                     val (kind, node) = (cte as? JsonObject)?.single() ?: return@forEach
@@ -148,7 +245,18 @@ internal object ExpressionNullability {
                             val relation = node.text("relname") ?: return
                             val name = node.node("alias")?.text("aliasname") ?: relation
                             val cte = if (node["schemaname"] == null) ctes[relation] else null
-                            register(name, Source(cte, nullable, ctes))
+                            register(
+                                name,
+                                if (cte != null) Source(cte, nullable, ctes)
+                                else Source(
+                                    select = null,
+                                    nullable = nullable,
+                                    ctes = ctes,
+                                    schema = node.text("schemaname"),
+                                    relation = relation,
+                                    hasColumnAliases = node.node("alias")?.list("colnames")?.isNotEmpty() == true,
+                                ),
+                            )
                         }
 
                         "RangeSubselect" -> {
@@ -167,25 +275,51 @@ internal object ExpressionNullability {
                 }
                 select.list("fromClause").forEach { collect(it, nullable = false) }
 
-                return Scope(from, groupingSets = select["groupClause"]?.let(::containsGroupingSet) == true)
+                val groupClause = select.list("groupClause")
+                val groupingSets = groupClause.any(::containsGroupingSet)
+                return Scope(
+                    from = from,
+                    groupingSets = groupingSets,
+                    ordinaryNonemptyGroupBy = groupClause.isNotEmpty() && !groupingSets,
+                    catalog = catalog,
+                )
             }
         }
     }
 
     /** `count(...)` resolved to the built-in, as an aggregate rather than a window function. */
-    private fun isCount(node: JsonObject): Boolean {
+    private fun isCount(node: JsonObject, catalog: NullabilityCatalog?): Boolean {
         val name = node.list("funcname").map { it.string() ?: return false }
-        val builtin = name == listOf("count") || name == listOf("pg_catalog", "count")
-        return builtin && node["over"] == null
+        return node["over"] == null && isBuiltinAggregate(name, "count", catalog)
+    }
+
+    /** Qualified pg_catalog names cannot be captured by a search-path overload. */
+    private fun isBuiltinAggregate(
+        functionName: List<String>,
+        name: String,
+        catalog: NullabilityCatalog?,
+        inputTypeName: String? = null,
+    ): Boolean = if (name == "string_agg") {
+        catalog?.isUnambiguousBuiltinAggregate(functionName, name, inputTypeName) == true
+    } else {
+        functionName == listOf("pg_catalog", name) ||
+            catalog?.isUnambiguousBuiltinAggregate(functionName, name, inputTypeName) == true
     }
 
     /** `(SELECT count(...) FROM ...)`: an ungrouped aggregate, so exactly one row. */
-    private fun isCountSubquery(element: JsonElement?): Boolean {
+    private fun isCountSubquery(element: JsonElement?, catalog: NullabilityCatalog?): Boolean {
         val select = (element as? JsonObject)?.node("SelectStmt") ?: return false
         val target = select.plainTargets()?.singleOrNull() ?: return false
         val oneRow = listOf("groupClause", "havingClause", "limitCount", "limitOffset").none { it in select }
-        return oneRow && unwrapCasts(target["val"])?.let { (kind, node) -> kind == "FuncCall" && isCount(node) } == true
+        val value = (target["val"] as? JsonObject)?.single() ?: return false
+        return oneRow && value.first == "FuncCall" && isCount(value.second, catalog)
     }
+
+    private fun isBuiltinArithmeticOperator(
+        operatorName: List<String>,
+        catalog: NullabilityCatalog?,
+    ): Boolean = operatorName.size == 2 && operatorName[0] == "pg_catalog" ||
+        catalog?.isUnambiguousBuiltinArithmeticOperator(operatorName) == true
 
     private fun unwrapCasts(element: JsonElement?): Pair<String, JsonObject>? {
         var current = (element as? JsonObject)?.single() ?: return null

@@ -1,6 +1,7 @@
 package io.pgdescribe.native
 
 import io.pgdescribe.core.EmbeddedPostgresServer
+import io.pgdescribe.core.NullabilitySource
 import io.pgdescribe.core.QueryAnalyzer
 import io.pgdescribe.core.QueryParser
 import io.pgdescribe.core.SqlParser
@@ -10,6 +11,7 @@ import java.sql.Connection
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 
@@ -39,7 +41,7 @@ class PreciseNullabilityTest {
                 connection.createStatement().use { statement ->
                     statement.execute(
                         """
-                        CREATE TABLE person (id int PRIMARY KEY, name text NOT NULL, note text);
+                        CREATE TABLE person (id int PRIMARY KEY, name text NOT NULL, note text, payload bytea NOT NULL);
                         CREATE TABLE pet (id int PRIMARY KEY, person_id int NOT NULL, nickname text NOT NULL);
                         """.trimIndent(),
                     )
@@ -194,7 +196,8 @@ class PreciseNullabilityTest {
                        ARRAY(SELECT nickname FROM pet ORDER BY nickname) AS nicknames,
                        COALESCE(p.note, '') AS note,
                        p.note IS NULL AS unnoted,
-                       (count(*) + count(t.id) * 2)::bigint AS score,
+                       (count(*) + count(t.id) * 2) AS score,
+                       count(*)::bigint AS casted,
                        -count(*) AS negated,
                        'literal' AS label
                 FROM person p LEFT JOIN pet t ON t.person_id = p.id
@@ -203,7 +206,7 @@ class PreciseNullabilityTest {
             assertEquals(
                 listOf(
                     "filtered" to false, "nicknames" to false, "note" to false, "unnoted" to false,
-                    "score" to false, "negated" to false, "label" to false,
+                    "score" to false, "casted" to true, "negated" to false, "label" to false,
                 ),
                 nullability(connection, sql, parser),
             )
@@ -271,7 +274,7 @@ class PreciseNullabilityTest {
     fun `a star or a set operation leaves expressions unproven rather than misaligned`() {
         withSchema { connection ->
             assertEquals(
-                listOf("id" to false, "name" to false, "note" to true, "count" to true),
+                listOf("id" to false, "name" to false, "note" to true, "payload" to false, "count" to true),
                 nullability(connection, "SELECT p.*, (SELECT count(*) FROM pet) AS count FROM person p", parser),
             )
             assertEquals(
@@ -294,6 +297,153 @@ class PreciseNullabilityTest {
         withSchema { connection ->
             val sql = "SELECT p.name FROM person p GROUP BY ROLLUP (p.name)"
             assertEquals(listOf("name" to true), nullability(connection, sql, withParser = parser))
+        }
+    }
+
+    @Test
+    fun `string agg over a not null input in an ordinary group is proven non null`() {
+        withSchema { connection ->
+            val sql = "SELECT string_agg(DISTINCT p.name, ',' ORDER BY p.name) AS names " +
+                "FROM person p GROUP BY p.id"
+            val query = QueryParser.parse("-- name: Q :many\n$sql", Path.of("q.sql")).queries.single()
+            val column = QueryAnalyzer(connection, parser).analyze(query).analyzed!!.columns.single()
+            assertEquals(false, column.nullable)
+            assertEquals(NullabilitySource.EXPRESSION_PROOF, column.nullabilityEvidence?.source)
+            assertTrue(column.nullabilityEvidence?.explanation?.contains("every group contributes") == true)
+            assertEquals(
+                listOf("bytes" to false),
+                nullability(
+                    connection,
+                    "SELECT string_agg(p.payload, '\\x2c'::bytea) AS bytes FROM person p GROUP BY p.id",
+                    parser,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `string agg with filter stays nullable`() {
+        withSchema { connection ->
+            val sql = "SELECT string_agg(p.name, ',') FILTER (WHERE p.id > 0) AS names " +
+                "FROM person p GROUP BY p.id"
+            assertEquals(listOf("names" to true), nullability(connection, sql, parser))
+        }
+    }
+
+    @Test
+    fun `string agg does not prove nullable or outer join nullable inputs`() {
+        withSchema { connection ->
+            assertEquals(
+                listOf("names" to true),
+                nullability(connection, "SELECT string_agg(p.note, ',') AS names FROM person p GROUP BY p.id", parser),
+            )
+            assertEquals(
+                listOf("names" to true),
+                nullability(
+                    connection,
+                    "SELECT string_agg(t.nickname, ',') AS names FROM person p " +
+                        "LEFT JOIN pet t ON t.person_id = p.id GROUP BY p.id",
+                    parser,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `string agg declines empty grouping sets and grouping sets`() {
+        withSchema { connection ->
+            val shapes = listOf(
+                "SELECT string_agg(p.name, ',') AS names FROM person p GROUP BY ()",
+                "SELECT string_agg(p.name, ',') AS names FROM person p GROUP BY ROLLUP (p.id)",
+                "SELECT string_agg(p.name, ',') AS names FROM person p GROUP BY CUBE (p.id)",
+                "SELECT string_agg(p.name, ',') AS names FROM person p GROUP BY GROUPING SETS ((p.id), ())",
+                "WITH people AS (SELECT id, name FROM person) " +
+                    "SELECT string_agg(p.name, ',') AS names FROM people p GROUP BY p.id",
+            )
+            shapes.forEach { sql ->
+                assertEquals(listOf("names" to true), nullability(connection, sql, parser), sql)
+            }
+        }
+    }
+
+    @Test
+    fun `string agg with a visible same named custom aggregate is not treated as the builtin`() {
+        withSchema { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("CREATE SCHEMA shadow")
+                statement.execute(
+                    "CREATE FUNCTION shadow.string_agg_state(s text, v text, d text) " +
+                        "RETURNS text LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT s || d || v'",
+                )
+                statement.execute(
+                    "CREATE AGGREGATE shadow.string_agg(text, text) " +
+                        "(SFUNC = shadow.string_agg_state, STYPE = text, INITCOND = '')",
+                )
+                statement.execute("SET search_path = shadow, public, pg_catalog")
+            }
+            val sql = "SELECT string_agg(p.name, ',') AS names FROM person p GROUP BY p.id"
+            assertEquals(listOf("names" to true), nullability(connection, sql, parser))
+        }
+    }
+
+    @Test
+    fun `case and coalesce compose base column proofs while nullable comparisons stay nullable`() {
+        withSchema { connection ->
+            val sql = "SELECT CASE WHEN p.note IS NULL THEN p.name ELSE p.name END AS safe, " +
+                "COALESCE(p.name, p.note) AS chosen, (p.note = 'x') AS comparison FROM person p"
+            assertEquals(
+                listOf("safe" to false, "chosen" to false, "comparison" to true),
+                nullability(connection, sql, parser),
+            )
+        }
+    }
+
+    @Test
+    fun `array agg uses the same nonempty group proof and preserves nullable cases`() {
+        withSchema { connection ->
+            assertEquals(
+                listOf("names" to false),
+                nullability(
+                    connection,
+                    "SELECT array_agg(DISTINCT p.name ORDER BY p.name) AS names " +
+                        "FROM person p GROUP BY p.id",
+                    parser,
+                ),
+            )
+            assertEquals(
+                listOf("names" to true),
+                nullability(
+                    connection,
+                    "SELECT array_agg(p.name) FILTER (WHERE p.id > 0) AS names " +
+                        "FROM person p GROUP BY p.id",
+                    parser,
+                ),
+            )
+            assertEquals(
+                listOf("names" to true),
+                nullability(
+                    connection,
+                    "SELECT array_agg(p.note) AS names FROM person p GROUP BY p.id",
+                    parser,
+                ),
+            )
+            assertEquals(
+                listOf("names" to true),
+                nullability(
+                    connection,
+                    "SELECT array_agg(p.name) AS names FROM person p",
+                    parser,
+                ),
+            )
+            assertEquals(
+                listOf("names" to true),
+                nullability(
+                    connection,
+                    "SELECT array_agg(p.name) OVER (ORDER BY p.id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) " +
+                        "AS names FROM person p",
+                    parser,
+                ),
+            )
         }
     }
 }

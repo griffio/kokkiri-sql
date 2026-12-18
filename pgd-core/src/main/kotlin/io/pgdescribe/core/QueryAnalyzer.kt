@@ -184,7 +184,9 @@ public class QueryAnalyzer(
 
                 // The parse tree is taken from the original `$n` form: `?` is not
                 // valid Postgres syntax and libpg_query would reject it.
-                val facts = parser?.parseTreeJson(query.sql)?.let { ParseTree.joinFacts(it) }
+                val facts = parser?.parseTreeJson(query.sql)?.let {
+                    ParseTree.joinFacts(it, NullabilityCatalog(connection))
+                }
                 val columns = Nullability.resolve(query, rewritten.masked, resultMetaData, described, facts)
 
                 diagnostics += Nullability.unknownOverrides(query, columns)

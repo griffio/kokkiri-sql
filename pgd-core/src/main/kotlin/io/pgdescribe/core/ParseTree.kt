@@ -53,7 +53,9 @@ public object ParseTree {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    public fun joinFacts(parseTreeJson: String): JoinFacts? {
+    public fun joinFacts(parseTreeJson: String): JoinFacts? = joinFacts(parseTreeJson, catalog = null)
+
+    internal fun joinFacts(parseTreeJson: String, catalog: NullabilityCatalog?): JoinFacts? {
         val root = runCatching { json.parseToJsonElement(parseTreeJson) }.getOrNull() as? JsonObject
             ?: return null
         val statements = root["stmts"] as? JsonArray ?: return null
@@ -94,7 +96,7 @@ public object ParseTree {
         }
 
         val statement = (statements.single() as? JsonObject)?.get("stmt") as? JsonObject
-        val expressions = statement?.let { ExpressionNullability.analyze(it) }
+        val expressions = statement?.let { ExpressionNullability.analyze(it, catalog) }
 
         return JoinFacts(
             nullableRelations = nullable,

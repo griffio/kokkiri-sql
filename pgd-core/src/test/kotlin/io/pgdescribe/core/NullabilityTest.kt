@@ -153,7 +153,7 @@ class NullabilityTest {
         val query = QueryParser.parse("-- name: Q :exactlyone\n$sql", java.nio.file.Path.of("q.sql")).queries.single()
         val tree = """
             {"stmts":[{"stmt":{"SelectStmt":{"targetList":[
-              {"ResTarget":{"val":{"FuncCall":{"funcname":[{"String":{"sval":"count"}}],"agg_star":true}}}}
+              {"ResTarget":{"val":{"FuncCall":{"funcname":[{"String":{"sval":"pg_catalog"}},{"String":{"sval":"count"}}],"agg_star":true}}}}
             ]}}}]}
         """.trimIndent()
         val resolved = Nullability.resolve(
