@@ -93,6 +93,7 @@ public class PgdPlugin : Plugin<Project> {
         reportRoot.set(project.layout.projectDirectory)
         url.set(extension.url)
         packageName.set(extension.packageName)
+        visibility.set(extension.visibility)
         toolVersion.set(PGD_VERSION)
         analysisMode.set(SqlParsers.available()?.description ?: "conservative")
     }

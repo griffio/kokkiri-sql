@@ -8,6 +8,7 @@ import org.gradle.api.provider.Property
  * pgd {
  *     directory.set(layout.projectDirectory.dir("db"))
  *     packageName.set("com.example.db")
+ *     visibility.set("internal")
  * }
  * ```
  *
@@ -23,6 +24,9 @@ public abstract class PgdExtension {
 
     /** Package for generated code. Overrides `pgd.toml`. */
     public abstract val packageName: Property<String>
+
+    /** Visibility for generated declarations. Overrides `pgd.toml`. */
+    public abstract val visibility: Property<String>
 
     /**
      * JDBC URL of an existing server. Falls back to `PGD_URL`. When unset an

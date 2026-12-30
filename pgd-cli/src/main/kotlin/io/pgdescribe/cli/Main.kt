@@ -7,6 +7,7 @@ import io.pgdescribe.core.CodeGenConfig
 import io.pgdescribe.core.CompatibilityRunner
 import io.pgdescribe.core.DescribeRunner
 import io.pgdescribe.core.GenerateRunner
+import io.pgdescribe.core.GeneratedVisibility
 import io.pgdescribe.core.PgdConfig
 import io.pgdescribe.core.SchemaRunner
 import io.pgdescribe.core.Severity
@@ -44,6 +45,7 @@ Options:
 
 check, describe and generate:
   --package <name>   Package for generated code
+  --visibility <mode> Generated visibility: public (default) or internal
 
 compat:
   --deployed-dir <path>  Deployed project directory holding pgd.toml, migrations/
@@ -78,6 +80,7 @@ private class Options {
     var queryName: String? = null
     var out: String? = null
     var packageName: String? = null
+    var visibility: String? = null
     var noSchema: Boolean = false
     var help: Boolean = false
     var problem: String? = null
@@ -167,6 +170,7 @@ private fun parseOptions(args: Array<String>, command: String?): Options {
             "--deployed-dir" -> options.deployedDir = value()
             "--out" -> options.out = value()
             "--package" -> options.packageName = value()
+            "--visibility" -> options.visibility = value()
             "--format" -> options.selectFormat(value())
             "--quiet" -> options.quiet = true
             "--no-schema" -> options.noSchema = true
@@ -203,6 +207,14 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
         return output.invalidConfig(configProblems, root.parent, command == "generate")
     }
 
+    if (options.visibility != null && command !in setOf("check", "describe", "generate")) {
+        return output.badUsage("--visibility is only used by check, describe and generate.")
+    }
+    val visibility = options.visibility?.let { value ->
+        GeneratedVisibility.parse(value)
+            ?: return output.badUsage("--visibility must be one of ${GeneratedVisibility.names}.")
+    } ?: fileConfig.visibility
+
     // Flags are relative to the shell, as in --out below.
     val queries = options.queries?.let { Path.of(it).toAbsolutePath().normalize() }
     if (command == "compat") {
@@ -226,7 +238,7 @@ private fun runCommand(command: String?, options: Options, output: CliOutput): I
         existingUrl = options.url,
         nullability = fileConfig.nullability,
     )
-    val codegen = CodeGenConfig(options.packageName ?: fileConfig.packageName, fileConfig.typeAliases)
+    val codegen = CodeGenConfig(options.packageName ?: fileConfig.packageName, fileConfig.typeAliases, visibility)
     if (command != "schema" && !PACKAGE.matches(codegen.packageName)) {
         return output.badUsage("'${codegen.packageName}' is not a valid Kotlin package name.")
     }

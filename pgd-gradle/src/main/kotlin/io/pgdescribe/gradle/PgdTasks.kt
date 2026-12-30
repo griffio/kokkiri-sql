@@ -4,6 +4,7 @@ import io.pgdescribe.core.CheckConfig
 import io.pgdescribe.core.CheckRunner
 import io.pgdescribe.core.CodeGenConfig
 import io.pgdescribe.core.GenerateRunner
+import io.pgdescribe.core.GeneratedVisibility
 import io.pgdescribe.core.PgdConfig
 import io.pgdescribe.core.Reporters
 import io.pgdescribe.core.Severity
@@ -80,6 +81,10 @@ public abstract class PgdTask : DefaultTask() {
     @get:Optional
     public abstract val packageName: Property<String>
 
+    @get:Input
+    @get:Optional
+    public abstract val visibility: Property<String>
+
     protected fun checkConfig(config: PgdConfig): CheckConfig = CheckConfig(
         migrationsDir = directory.get().asFile.toPath().resolve(config.migrations),
         queriesDir = directory.get().asFile.toPath().resolve(config.queries),
@@ -87,8 +92,18 @@ public abstract class PgdTask : DefaultTask() {
         nullability = config.nullability,
     )
 
-    protected fun codegenConfig(config: PgdConfig): CodeGenConfig =
-        CodeGenConfig(packageName.orNull ?: config.packageName, config.typeAliases)
+    protected fun codegenConfig(config: PgdConfig): CodeGenConfig {
+        val visibilityName = visibility.orNull
+        val override = visibilityName?.let(GeneratedVisibility::parse)
+        if (visibilityName != null && override == null) {
+            throw GradleException("pgd: visibility must be one of ${GeneratedVisibility.names}.")
+        }
+        return CodeGenConfig(
+            packageName = packageName.orNull ?: config.packageName,
+            typeAliases = config.typeAliases,
+            visibility = override ?: config.visibility,
+        )
+    }
 
     protected fun fileConfig(): PgdConfig {
         val (config, problems) = PgdConfig.load(directory.get().asFile.toPath())

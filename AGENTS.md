@@ -11,8 +11,10 @@ pgd generate --dir db       # check, then write Kotlin and schema.md
 pgd schema --dir db         # refresh schema.md / schema.json only
 ```
 
-Settings live in `db/pgd.toml` (package, output directory, type aliases), so
-`generate` usually needs no flags.
+Settings live in `db/pgd.toml` (package, output directory, type aliases,
+generated visibility), so `generate` usually needs no flags. Set
+`visibility = "internal"` to make generated types and APIs internal to their
+module; the default is `public`.
 
 In a Gradle build the same thing is `./gradlew pgdGenerate` (or just
 `compileKotlin`, which depends on it) and `./gradlew pgdCheck`. Generated code

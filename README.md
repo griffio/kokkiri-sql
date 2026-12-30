@@ -551,6 +551,7 @@ paths in it are relative to the file.
 ```toml
 package = "com.example.db"
 output  = "../src/main/kotlin"
+visibility = "internal" # public by default
 
 [types]
 # Treat a Postgres type as another Postgres type. For extension types pgd does
@@ -558,6 +559,12 @@ output  = "../src/main/kotlin"
 interval = "text"
 mood     = "text"
 ```
+
+Set `visibility = "internal"` to keep generated row classes, key wrappers,
+enums, query functions and their overloads inside the module that owns the
+queries. The setting also covers batch and COPY APIs so no public declaration
+exposes an internal generated type. `public` is the default. `--visibility`
+overrides the file setting for `check`, `describe` and `generate`.
 
 ## schema.md
 
@@ -577,6 +584,7 @@ plugins {
 pgd {
     directory.set(layout.projectDirectory.dir("db"))   // default
     packageName.set("com.example.db")                  // or set it in pgd.toml
+    visibility.set("internal")                         // optional; or set it in pgd.toml
 }
 ```
 

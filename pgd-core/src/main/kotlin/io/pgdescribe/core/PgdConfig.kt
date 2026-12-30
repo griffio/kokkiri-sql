@@ -14,6 +14,7 @@ import org.tomlj.TomlTable
  * ```toml
  * package = "com.example.db"
  * output  = "src/main/kotlin"
+ * visibility = "internal"
  *
  * [types]
  * # Treat a Postgres type as another Postgres type. Useful for extension types
@@ -42,6 +43,20 @@ public enum class NullabilityMode {
     }
 }
 
+/** Visibility used for generated Kotlin declarations. */
+public enum class GeneratedVisibility {
+    PUBLIC,
+    INTERNAL,
+    ;
+
+    public companion object {
+        public fun parse(value: String): GeneratedVisibility? =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
+
+        public val names: String get() = entries.joinToString(", ") { it.name.lowercase() }
+    }
+}
+
 public data class PgdConfig(
     val packageName: String = DEFAULT_PACKAGE,
     val output: String = DEFAULT_OUTPUT,
@@ -50,6 +65,7 @@ public data class PgdConfig(
     /** Postgres type name to another Postgres type name. */
     val typeAliases: Map<String, String> = emptyMap(),
     val nullability: NullabilityMode = NullabilityMode.AUTO,
+    val visibility: GeneratedVisibility = GeneratedVisibility.PUBLIC,
 ) {
     public companion object {
         public const val FILE_NAME: String = "pgd.toml"
@@ -151,6 +167,16 @@ public data class PgdConfig(
                 )
             }
 
+            val visibilityName = string("visibility", GeneratedVisibility.PUBLIC.name.lowercase())
+            val visibility = GeneratedVisibility.parse(visibilityName)
+            if (visibility == null) {
+                diagnostics += problem(
+                    "'$visibilityName' is not a generated visibility.",
+                    "Use one of ${GeneratedVisibility.names}.",
+                    parsed.inputPositionOf("visibility"),
+                )
+            }
+
             val config = PgdConfig(
                 packageName = packageName,
                 output = string("output", DEFAULT_OUTPUT),
@@ -158,6 +184,7 @@ public data class PgdConfig(
                 queries = string("queries", "queries"),
                 typeAliases = aliases,
                 nullability = nullability ?: NullabilityMode.AUTO,
+                visibility = visibility ?: GeneratedVisibility.PUBLIC,
             )
             return config to diagnostics
         }
