@@ -63,6 +63,11 @@ Rules:
   error will tell you when this is needed.
 - `-- nullable:` / `-- notnull:` override inferred column nullability. Reach for
   these only when the checker is wrong; prefer fixing the query.
+- Each supported single-column primary key generates an inline Kotlin value
+  class. Direct key results and single-column foreign keys use the matching
+  wrapper. Name parameter associations explicitly with `-- key-param: userId = users.id`;
+  for predicate parameters, qualify the name, e.g. `byId.id = users.id`.
+  Composite keys are not wrapped.
 
 Directives are only read in the comment block directly after the header. Once
 the statement body starts, `--` lines are ordinary SQL comments.
@@ -128,11 +133,13 @@ pgd check --dir db --queries ../deployed/db/queries   # a worktree of the deploy
 | PGD1008 | `-- batch` on a statement that returns rows, or takes no parameters. |
 | PGD1009 | A `:copy` statement is not `COPY table (columns) FROM STDIN`, or copies a type COPY text cannot carry. |
 | PGD2001-2005 | Malformed query file: duplicate name, bad header, unknown tag, SQL with no header, empty body. |
+| PGD2008 | Malformed `-- key-param:` annotation, or annotation names an unknown parameter. |
 | PGD3001-3003 | A migration failed, or a migrations/queries directory is missing or empty. |
-| PGD4001 | No Kotlin type for a Postgres type. Arrays, enums, domains and composites are not supported yet. |
+| PGD4001 | No Kotlin type for a Postgres type. Composite and range types are not supported yet. |
 | PGD4002 | Two result columns collapse to the same Kotlin property. Alias one. |
 | PGD4003 | Two parameters collapse to the same Kotlin name. |
 | PGD4004 | Two Postgres enums, or two labels, collapse to the same Kotlin name. |
+| PGD4007 | Key wrapper names collide, or a key parameter annotation points to an unsupported or mismatched key column. |
 | PGD5001 | `pgd.toml` is unreadable or has a bad value. |
 | PGD5002 | `nullability = "precise"` but Postgres' parser is not installed. |
 

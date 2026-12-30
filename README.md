@@ -125,6 +125,34 @@ WHERE active AND ($1::timestamptz IS NULL OR created_at > $1::timestamptz);
 fun Connection.findUsers(since: OffsetDateTime?): List<FindUsersRow>
 ```
 
+Each supported single-column primary key gets a distinct inline value class,
+named from its schema, table and key column. Direct key columns in results use
+that wrapper, and a single-column foreign key uses the wrapper of the primary
+key it references. Expressions keep their described PostgreSQL scalar type.
+
+Parameter identity must be stated because PostgreSQL describes parameter types,
+but does not say which key column a parameter represents. Use `-- key-param:`
+for a named query parameter, or qualify a predicate parameter with its
+predicate name:
+
+```sql
+-- name: FindUserById :one
+-- params: userId
+-- key-param: userId = users.id
+SELECT id, email FROM users WHERE id = $1::bigint;
+
+-- name: ListUsers :many
+-- predicate: byId(id) = u.id = $1
+-- key-param: byId.id = users.id
+SELECT u.id, u.email FROM users u WHERE /* pgd:filter */ TRUE;
+```
+
+The generated parameter and result types are `UsersId`; nullable key
+parameters become `UsersId?`. Composite keys are not wrapped. An annotation is
+checked against the named key column and the parameter's PostgreSQL type.
+Generated wrappers use the underlying scalar for JDBC reads and writes, so no
+runtime library is added.
+
 Prose in the comment block after the header, or in a comment block directly
 above it, becomes the generated function's KDoc. It is not part of the
 statement, so it is never sent to Postgres, and a directive written after it is
@@ -252,7 +280,7 @@ nothing to learn — extension functions on `java.sql.Connection`:
 
 ```kotlin
 data class FindUserByEmailRow(
-    val id: Long,
+    val id: UsersId,
     val email: String,
     val displayName: String?,
     val createdAt: OffsetDateTime,
@@ -294,7 +322,7 @@ the one that does the work — the `Row` form is a one-line delegate to it:
 fun <T : Any> Connection.findUserByEmail(
     email: String,
     mapper: (
-        id: Long,
+        id: UsersId,
         email: String,
         displayName: String?,
         createdAt: OffsetDateTime,
@@ -312,7 +340,7 @@ So a class the generator will never emit — `@Serializable`, `internal`, a
 
 ```kotlin
 @Serializable
-internal data class User(val id: Long, val email: String, val name: String?)
+internal data class User(val id: UsersId, val email: String, val name: String?)
 
 val users = connection.findUserByEmail("ada@example.com") { id, email, name, _ ->
     User(id, email, name)
@@ -426,7 +454,7 @@ SELECT u.id, u.email, o.total_cents
 FROM users u LEFT JOIN orders o ON o.user_id = u.id
 ```
 
-`conservative` types all three nullable. `precise` gives `id: Long`,
+`conservative` types all three nullable. `precise` gives `id: UsersId`,
 `email: String`, `total_cents: Int?`. Both are wrong only in the safe direction;
 `precise` is just less pessimistic.
 

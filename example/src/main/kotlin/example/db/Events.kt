@@ -8,7 +8,7 @@ import org.postgresql.PGConnection
 import org.postgresql.copy.PGCopyOutputStream
 
 data class BulkLoadEventsRow(
-    val userId: Long,
+    val userId: UsersId,
     val name: String,
     val note: String?,
     val feeling: Mood,
@@ -27,7 +27,7 @@ fun Connection.bulkLoadEvents(rows: Iterable<BulkLoadEventsRow>): Long {
     try {
         val out = copy.bufferedWriter()
         for (row in rows) {
-            out.write(pgdCopyText(row.userId))
+            out.write(pgdCopyText(row.userId.value))
             out.write("\t")
             out.write(pgdCopyText(row.name))
             out.write("\t")
@@ -46,7 +46,7 @@ fun Connection.bulkLoadEvents(rows: Iterable<BulkLoadEventsRow>): Long {
 }
 
 data class RecordEventRow(
-    val id: Long,
+    val id: EventsId,
     val happened: OffsetDateTime,
 )
 
@@ -63,16 +63,16 @@ private const val RECORD_EVENT: String =
  * ```
  */
 fun <T : Any> Connection.recordEvent(
-    userId: Long,
+    userId: UsersId,
     name: String,
     feeling: Mood,
     mapper: (
-        id: Long,
+        id: EventsId,
         happened: OffsetDateTime,
     ) -> T,
 ): T =
     prepareStatement(RECORD_EVENT).use { statement ->
-        statement.setLong(1, userId)
+        statement.setLong(1, userId.value)
         statement.setString(2, name)
         statement.setObject(3, feeling.label, Types.OTHER)
         statement.executeQuery().use { resultSet ->
@@ -80,7 +80,7 @@ fun <T : Any> Connection.recordEvent(
                 "RecordEvent is declared :exactlyone but matched no rows"
             }
             val row = mapper(
-                resultSet.getLong(1),
+                EventsId(resultSet.getLong(1)),
                 checkNotNull(resultSet.getObject(2, OffsetDateTime::class.java)),
             )
             check(!resultSet.next()) {
@@ -91,7 +91,7 @@ fun <T : Any> Connection.recordEvent(
     }
 
 /** Maps each row to [RecordEventRow]. */
-fun Connection.recordEvent(userId: Long, name: String, feeling: Mood): RecordEventRow =
+fun Connection.recordEvent(userId: UsersId, name: String, feeling: Mood): RecordEventRow =
     recordEvent(userId, name, feeling, ::RecordEventRow)
 
 private const val ANNOTATE_EVENT: String =
@@ -102,15 +102,15 @@ private const val ANNOTATE_EVENT: String =
  * UPDATE events SET note = $2::text WHERE id = $1::bigint
  * ```
  */
-fun Connection.annotateEvent(id: Long, note: String): Int =
+fun Connection.annotateEvent(id: EventsId, note: String): Int =
     prepareStatement(ANNOTATE_EVENT).use { statement ->
         statement.setString(1, note)
-        statement.setLong(2, id)
+        statement.setLong(2, id.value)
         statement.executeUpdate()
     }
 
 data class AnnotateEventParams(
-    val id: Long,
+    val id: EventsId,
     val note: String,
 )
 
@@ -119,7 +119,7 @@ fun Connection.annotateEventBatch(rows: Iterable<AnnotateEventParams>): IntArray
     prepareStatement(ANNOTATE_EVENT).use { statement ->
         for (row in rows) {
             statement.setString(1, row.note)
-            statement.setLong(2, row.id)
+            statement.setLong(2, row.id.value)
             statement.addBatch()
         }
         statement.executeBatch()
@@ -155,9 +155,9 @@ private const val EVENT_NAMES: String =
  * SELECT name FROM events WHERE user_id = $1::bigint ORDER BY id
  * ```
  */
-fun Connection.eventNames(userId: Long): List<String> =
+fun Connection.eventNames(userId: UsersId): List<String> =
     prepareStatement(EVENT_NAMES).use { statement ->
-        statement.setLong(1, userId)
+        statement.setLong(1, userId.value)
         statement.executeQuery().use { resultSet ->
             val rows = ArrayList<String>()
             while (resultSet.next()) {

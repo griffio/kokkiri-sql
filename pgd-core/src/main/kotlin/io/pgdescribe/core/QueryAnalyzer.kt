@@ -26,6 +26,8 @@ public data class ColumnInfo(
     /** See [Nullability]; conservative, so this may be true where a proof was possible. */
     val nullable: Boolean = true,
     val nullabilityEvidence: NullabilityEvidence? = null,
+    /** Schema reported by pgjdbc for direct base-column results, when available. */
+    val baseSchema: String? = null,
 )
 
 public data class AnalyzedQuery(
@@ -107,13 +109,18 @@ public class QueryAnalyzer(
             connection.prepareStatement(copy.describeSql()).use { statement ->
                 val resultMetaData = statement.metaData
                 val columnCount = resultMetaData?.columnCount ?: 0
+                val base = resultMetaData as? PGResultSetMetaData
                 val columns = (1..columnCount).map { i ->
                     val column = ColumnInfo(
                         index = i,
                         label = copy.columns[i - 1],
                         typeName = runCatching { resultMetaData!!.getColumnTypeName(i) }.getOrNull(),
-                        baseTable = copy.table,
-                        baseColumn = copy.columns[i - 1],
+                        baseTable = runCatching { base?.getBaseTableName(i) }.getOrNull()?.ifEmpty { null }
+                            ?: copy.table.substringAfterLast('.').trim('"'),
+                        baseColumn = runCatching { base?.getBaseColumnName(i) }.getOrNull()?.ifEmpty { null }
+                            ?: copy.columns[i - 1],
+                        baseSchema = runCatching { base?.getBaseSchemaName(i) }.getOrNull()?.ifEmpty { null }
+                            ?: copy.table.substringBeforeLast('.', "public").trim('"'),
                     )
                     Nullability.fromCatalog(column, resultMetaData)
                 }
@@ -179,6 +186,7 @@ public class QueryAnalyzer(
                         typeName = runCatching { resultMetaData.getColumnTypeName(i) }.getOrNull(),
                         baseTable = runCatching { base?.getBaseTableName(i) }.getOrNull()?.ifEmpty { null },
                         baseColumn = runCatching { base?.getBaseColumnName(i) }.getOrNull()?.ifEmpty { null },
+                        baseSchema = runCatching { base?.getBaseSchemaName(i) }.getOrNull()?.ifEmpty { null },
                     )
                 }
 

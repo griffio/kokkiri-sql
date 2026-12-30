@@ -12,6 +12,13 @@ SELECT id, email, display_name, created_at
 FROM users
 WHERE email = $1::text;
 
+-- name: FindUserById :one
+-- params: userId
+-- key-param: userId = users.id
+SELECT id, email, display_name, created_at
+FROM users
+WHERE id = $1::bigint;
+
 -- name: SearchUsers :many
 -- Every user whose email contains the fragment, or every user when it is NULL.
 -- A nullable parameter is the honest form of an optional filter: no sentinel.
@@ -25,6 +32,7 @@ ORDER BY id;
 -- params: active, resultLimit
 -- predicate: byContact(value) = u.email = $1 OR u.display_name = $1
 -- predicate: byId(id) = u.id = $1
+-- key-param: byId.id = users.id
 SELECT u.id, u.email
 FROM users u
 WHERE (u.active = $1) AND /* pgd:filter */ TRUE

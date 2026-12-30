@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
  * Bumped when diagnostics or generated output could change. Build tools use it
  * as a cache key so upgrading pgd re-runs the affected tasks.
  */
-public const val PGD_VERSION: String = "0.5.2"
+public const val PGD_VERSION: String = "0.5.3"
 
 @Serializable
 public enum class Severity { ERROR, WARNING }
@@ -82,6 +82,9 @@ public data class Diagnostic(
         public const val QUERY_NOT_FOUND: String = "PGD2006"
         public const val FILTER_FORM: String = "PGD2007"
 
+        /** A malformed or unknown `-- key-param:` association. */
+        public const val KEY_PARAM_ANNOTATION: String = "PGD2008"
+
         /** Two Postgres enums, or two labels, collapse to the same Kotlin name. */
         public const val ENUM_COLLISION: String = "PGD4004"
 
@@ -90,6 +93,9 @@ public data class Diagnostic(
 
         /** Two sources would write the same generated Kotlin file. */
         public const val OUTPUT_PATH_COLLISION: String = "PGD4006"
+
+        /** A key wrapper name collides, or an explicit key association is invalid. */
+        public const val KEY_TYPE: String = "PGD4007"
 
         /** pgd.toml is unreadable or has a bad value. */
         public const val CONFIG_ERROR: String = "PGD5001"

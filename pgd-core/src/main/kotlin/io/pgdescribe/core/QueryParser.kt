@@ -65,6 +65,8 @@ public data class ParsedQuery(
     val headerLine: Int,
     val sqlStartLine: Int,
     val predicates: List<ParsedPredicate> = emptyList(),
+    /** Explicit parameter-to-key-column associations, optionally predicate-scoped. */
+    val keyParams: Map<String, String> = emptyMap(),
 )
 
 public data class QueryParseResult(
@@ -100,6 +102,7 @@ public object QueryParser {
     private val COMMENT = Regex("""^\s*--\s?(.*)$""")
     private val PREDICATE = Regex("""^\s*--\s*predicate\s*:\s*(.*)$""")
     private val PREDICATE_BODY = Regex("""^([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*=\s*(\S.*)$""")
+    private val KEY_PARAM = Regex("""^\s*--\s*key-param\s*:\s*(.*)$""")
 
     public fun parseFile(file: Path): QueryParseResult = parse(file.readText(), file)
 
@@ -177,8 +180,23 @@ public object QueryParser {
                 headerLine = header.line,
                 sqlStartLine = kept.first().index + 1,
                 predicates = header.predicates.toList(),
+                keyParams = header.keyParams.toMap(),
             )
             diagnostics += checkParams(query)
+            val knownKeyParams = query.paramNames.toSet() + query.predicates.flatMap { predicate ->
+                predicate.paramNames.map { "${predicate.name}.$it" }
+            }
+            for (selector in query.keyParams.keys) {
+                if (selector !in knownKeyParams) {
+                    error(
+                        header.line,
+                        Diagnostic.KEY_PARAM_ANNOTATION,
+                        "Key parameter annotation '$selector' does not name a declared query or predicate parameter.",
+                        "Add the parameter to `-- params:` or use `predicateName.parameterName` for a predicate parameter.",
+                        query.name,
+                    )
+                }
+            }
             for (predicate in query.predicates) {
                 val subject = "Predicate '${predicate.name}'"
                 val used = SqlRewriter.toJdbc(predicate.sql).distinct
@@ -214,6 +232,30 @@ public object QueryParser {
                         "Write `-- predicate: byAuthor(authorId) = b.author_id = $1`.",
                         current.name,
                     )
+                    commentRun.clear()
+                    continue
+                }
+
+                val keyParam = KEY_PARAM.matchEntire(raw)
+                if (keyParam != null) {
+                    val mapping = parseKeyParam(keyParam.groupValues[1])
+                    if (mapping == null) {
+                        error(
+                            lineNo,
+                            Diagnostic.KEY_PARAM_ANNOTATION,
+                            "Invalid key parameter annotation.",
+                            "Write `-- key-param: userId = users.id` or `-- key-param: byId.id = users.id`.",
+                            current.name,
+                        )
+                    } else if (current.keyParams.putIfAbsent(mapping.first, mapping.second) != null) {
+                        error(
+                            lineNo,
+                            Diagnostic.KEY_PARAM_ANNOTATION,
+                            "Key parameter '${mapping.first}' is annotated more than once.",
+                            "Keep one `-- key-param:` annotation for each parameter.",
+                            current.name,
+                        )
+                    }
                     commentRun.clear()
                     continue
                 }
@@ -448,6 +490,18 @@ public object QueryParser {
         return ParsedPredicate(name, sql, paramNames, nullable, line)
     }
 
+    private fun parseKeyParam(declaration: String): Pair<String, String>? {
+        val sides = declaration.split('=', limit = 2)
+        if (sides.size != 2) return null
+        val selector = sides[0].trim()
+        val column = sides[1].trim()
+        val selectorParts = selector.split('.')
+        val columnParts = column.split('.')
+        if (selectorParts.size !in 1..2 || selectorParts.any { !IDENTIFIER.matches(it) }) return null
+        if (columnParts.size !in 2..3 || columnParts.any { !IDENTIFIER.matches(it) }) return null
+        return selector to column
+    }
+
     private class Header(
         val name: String,
         val cardinality: Cardinality,
@@ -457,6 +511,7 @@ public object QueryParser {
         var nullableParams: Set<String> = emptySet()
         val doc: MutableList<String> = mutableListOf()
         val predicates: MutableList<ParsedPredicate> = mutableListOf()
+        val keyParams: MutableMap<String, String> = linkedMapOf()
         var nullable: Set<String> = emptySet()
         var notNull: Set<String> = emptySet()
         var batch: Boolean = false

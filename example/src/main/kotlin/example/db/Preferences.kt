@@ -22,9 +22,9 @@ private const val SET_PREFERENCES: String =
  *     settings = EXCLUDED.settings
  * ```
  */
-fun Connection.setPreferences(userId: Long, mood: Mood, tags: List<String?>, settings: String) {
+fun Connection.setPreferences(userId: UsersId, mood: Mood, tags: List<String?>, settings: String) {
     prepareStatement(SET_PREFERENCES).use { statement ->
-        statement.setLong(1, userId)
+        statement.setLong(1, userId.value)
         statement.setObject(2, mood.label, Types.OTHER)
         statement.setArray(3, createArrayOf("text", tags.toTypedArray()))
         statement.setString(4, settings)
@@ -33,7 +33,7 @@ fun Connection.setPreferences(userId: Long, mood: Mood, tags: List<String?>, set
 }
 
 data class FindPreferencesRow(
-    val userId: Long,
+    val userId: UsersId,
     val mood: Mood,
     val tags: List<String?>,
     val contact: String?,
@@ -54,9 +54,9 @@ private const val FIND_PREFERENCES: String =
  * ```
  */
 fun <T : Any> Connection.findPreferences(
-    userId: Long,
+    userId: UsersId,
     mapper: (
-        userId: Long,
+        userId: UsersId,
         mood: Mood,
         tags: List<String?>,
         contact: String?,
@@ -65,13 +65,13 @@ fun <T : Any> Connection.findPreferences(
     ) -> T,
 ): T? =
     prepareStatement(FIND_PREFERENCES).use { statement ->
-        statement.setLong(1, userId)
+        statement.setLong(1, userId.value)
         statement.executeQuery().use { resultSet ->
             if (!resultSet.next()) {
                 null
             } else {
                 val row = mapper(
-                    resultSet.getLong(1),
+                    UsersId(resultSet.getLong(1)),
                     Mood.fromLabel(checkNotNull(resultSet.getString(2))),
                     checkNotNull(resultSet.getArray(3)).let { array -> (array.array as Array<*>).map { it as String? } },
                     resultSet.getString(4),
@@ -87,7 +87,7 @@ fun <T : Any> Connection.findPreferences(
     }
 
 /** Maps each row to [FindPreferencesRow]. */
-fun Connection.findPreferences(userId: Long): FindPreferencesRow? =
+fun Connection.findPreferences(userId: UsersId): FindPreferencesRow? =
     findPreferences(userId, ::FindPreferencesRow)
 
 private const val USERS_IN_MOOD: String =
@@ -104,13 +104,13 @@ private const val USERS_IN_MOOD: String =
  * ORDER BY user_id
  * ```
  */
-fun Connection.usersInMood(mood: Mood): List<Long> =
+fun Connection.usersInMood(mood: Mood): List<UsersId> =
     prepareStatement(USERS_IN_MOOD).use { statement ->
         statement.setObject(1, mood.label, Types.OTHER)
         statement.executeQuery().use { resultSet ->
-            val rows = ArrayList<Long>()
+            val rows = ArrayList<UsersId>()
             while (resultSet.next()) {
-                rows += resultSet.getLong(1)
+                rows += UsersId(resultSet.getLong(1))
             }
             rows
         }

@@ -7,7 +7,7 @@ import java.sql.Types
 import java.time.OffsetDateTime
 
 data class FindActiveUsersRow(
-    val id: Long?,
+    val id: UsersId?,
     val email: String?,
     val displayName: String?,
     val totalCents: Int?,
@@ -32,7 +32,7 @@ private const val FIND_ACTIVE_USERS: String =
 fun <T : Any> Connection.findActiveUsers(
     since: OffsetDateTime,
     mapper: (
-        id: Long?,
+        id: UsersId?,
         email: String?,
         displayName: String?,
         totalCents: Int?,
@@ -44,7 +44,7 @@ fun <T : Any> Connection.findActiveUsers(
             val rows = ArrayList<T>()
             while (resultSet.next()) {
                 rows += mapper(
-                    resultSet.getLong(1).takeUnless { resultSet.wasNull() },
+                    resultSet.getLong(1).takeUnless { resultSet.wasNull() }?.let { UsersId(it) },
                     resultSet.getString(2),
                     resultSet.getString(3),
                     resultSet.getInt(4).takeUnless { resultSet.wasNull() },
@@ -59,7 +59,7 @@ fun Connection.findActiveUsers(since: OffsetDateTime): List<FindActiveUsersRow> 
     findActiveUsers(since, ::FindActiveUsersRow)
 
 data class FindUserByEmailRow(
-    val id: Long,
+    val id: UsersId,
     val email: String,
     val displayName: String?,
     val createdAt: OffsetDateTime,
@@ -80,7 +80,7 @@ private const val FIND_USER_BY_EMAIL: String =
 fun <T : Any> Connection.findUserByEmail(
     email: String,
     mapper: (
-        id: Long,
+        id: UsersId,
         email: String,
         displayName: String?,
         createdAt: OffsetDateTime,
@@ -93,7 +93,7 @@ fun <T : Any> Connection.findUserByEmail(
                 null
             } else {
                 val row = mapper(
-                    resultSet.getLong(1),
+                    UsersId(resultSet.getLong(1)),
                     checkNotNull(resultSet.getString(2)),
                     resultSet.getString(3),
                     checkNotNull(resultSet.getObject(4, OffsetDateTime::class.java)),
@@ -110,8 +110,60 @@ fun <T : Any> Connection.findUserByEmail(
 fun Connection.findUserByEmail(email: String): FindUserByEmailRow? =
     findUserByEmail(email, ::FindUserByEmailRow)
 
+data class FindUserByIdRow(
+    val id: UsersId,
+    val email: String,
+    val displayName: String?,
+    val createdAt: OffsetDateTime,
+)
+
+private const val FIND_USER_BY_ID: String =
+    "SELECT id, email, display_name, created_at\n" +
+        "FROM users\n" +
+        "WHERE id = ? ::bigint"
+
+/**
+ * ```sql
+ * SELECT id, email, display_name, created_at
+ * FROM users
+ * WHERE id = $1::bigint
+ * ```
+ */
+fun <T : Any> Connection.findUserById(
+    userId: UsersId,
+    mapper: (
+        id: UsersId,
+        email: String,
+        displayName: String?,
+        createdAt: OffsetDateTime,
+    ) -> T,
+): T? =
+    prepareStatement(FIND_USER_BY_ID).use { statement ->
+        statement.setLong(1, userId.value)
+        statement.executeQuery().use { resultSet ->
+            if (!resultSet.next()) {
+                null
+            } else {
+                val row = mapper(
+                    UsersId(resultSet.getLong(1)),
+                    checkNotNull(resultSet.getString(2)),
+                    resultSet.getString(3),
+                    checkNotNull(resultSet.getObject(4, OffsetDateTime::class.java)),
+                )
+                check(!resultSet.next()) {
+                    "FindUserById is declared :one but matched more than one row"
+                }
+                row
+            }
+        }
+    }
+
+/** Maps each row to [FindUserByIdRow]. */
+fun Connection.findUserById(userId: UsersId): FindUserByIdRow? =
+    findUserById(userId, ::FindUserByIdRow)
+
 data class SearchUsersRow(
-    val id: Long,
+    val id: UsersId,
     val email: String,
 )
 
@@ -135,7 +187,7 @@ private const val SEARCH_USERS: String =
 fun <T : Any> Connection.searchUsers(
     emailFragment: String?,
     mapper: (
-        id: Long,
+        id: UsersId,
         email: String,
     ) -> T,
 ): List<T> =
@@ -146,7 +198,7 @@ fun <T : Any> Connection.searchUsers(
             val rows = ArrayList<T>()
             while (resultSet.next()) {
                 rows += mapper(
-                    resultSet.getLong(1),
+                    UsersId(resultSet.getLong(1)),
                     checkNotNull(resultSet.getString(2)),
                 )
             }
@@ -180,16 +232,16 @@ class ListUsersFilter private constructor(
                 start + 2
             }
 
-        fun byId(id: Long): ListUsersFilter =
+        fun byId(id: UsersId): ListUsersFilter =
             ListUsersFilter("(\nu.id = ? \n)") { statement, start ->
-                statement.setLong(start, id)
+                statement.setLong(start, id.value)
                 start + 1
             }
     }
 }
 
 data class ListUsersRow(
-    val id: Long,
+    val id: UsersId,
     val email: String,
 )
 
@@ -214,7 +266,7 @@ fun <T : Any> Connection.listUsers(
     resultLimit: Long,
     filter: ListUsersFilter? = null,
     mapper: (
-        id: Long,
+        id: UsersId,
         email: String,
     ) -> T,
 ): List<T> =
@@ -228,7 +280,7 @@ fun <T : Any> Connection.listUsers(
             val rows = ArrayList<T>()
             while (resultSet.next()) {
                 rows += mapper(
-                    resultSet.getLong(1),
+                    UsersId(resultSet.getLong(1)),
                     checkNotNull(resultSet.getString(2)),
                 )
             }
@@ -245,7 +297,7 @@ fun Connection.listUsers(
     listUsers(active, resultLimit, filter, ::ListUsersRow)
 
 data class InsertUserRow(
-    val id: Long,
+    val id: UsersId,
     val createdAt: OffsetDateTime,
 )
 
@@ -265,7 +317,7 @@ fun <T : Any> Connection.insertUser(
     email: String,
     displayName: String,
     mapper: (
-        id: Long,
+        id: UsersId,
         createdAt: OffsetDateTime,
     ) -> T,
 ): T? =
@@ -277,7 +329,7 @@ fun <T : Any> Connection.insertUser(
                 null
             } else {
                 val row = mapper(
-                    resultSet.getLong(1),
+                    UsersId(resultSet.getLong(1)),
                     checkNotNull(resultSet.getObject(2, OffsetDateTime::class.java)),
                 )
                 check(!resultSet.next()) {

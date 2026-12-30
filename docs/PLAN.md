@@ -79,7 +79,7 @@ Generated output, deliberately boring:
 
 ```kotlin
 public data class FindActiveUsersRow(
-  public val id: Long,
+  public val id: UsersId,
   public val email: String,
   public val displayName: String,
   public val totalCents: Int?,   // LEFT JOIN -> nullable
@@ -747,8 +747,8 @@ matching if it can be had cheaply.
 The mapper overload is the column adapter, written in Kotlin:
 
 ```kotlin
-fun toUser(id: Long, email: String, name: String?, at: OffsetDateTime) =
-    User(UserId(id), Email(email), name, at)
+fun toUser(id: UsersId, email: String, name: String?, at: OffsetDateTime) =
+    User(id, Email(email), name, at)
 
 val u = connection.findUserByEmail("ada@example.com", ::toUser)
 ```
@@ -759,7 +759,9 @@ and joins — where `AS` degrades silently — because it is keyed on the query'
 actual described shape rather than on a table column. And it fails at compile
 time when the schema moves, which is the §0 property both alternatives lack.
 
-**Decision: build no mapping layer.**
+**Decision: build no general custom mapping layer.** Schema key wrappers are a
+narrow exception: they derive from declared primary and foreign key metadata,
+and do not let a caller assign arbitrary application types to columns. See §23.
 
 ### If this is revisited
 
@@ -980,4 +982,35 @@ documents that query instead of vanishing.
 build never showed which mode produced the types — a green build on JDK 17
 looked identical to one on 25. The effective mode is now on `CheckReport` and
 `GenerateReport` (and their JSON), and the text summary ends with it.
+
+## 23. Schema key wrappers
+
+Issue 7 adds type-safe Kotlin IDs without reopening the general column mapping
+decision in §20. A supported single-column primary key gets a deterministic
+`@JvmInline value class` from its schema, table and key column. A direct result
+column uses that wrapper; a single-column foreign key uses the wrapper of the
+single-column primary key it references. Composite keys remain scalar.
+
+Postgres describes parameter types, not the table column that gave a parameter
+its type. Parameter identity therefore comes from an explicit query directive,
+not a name heuristic or a matching scalar type:
+
+```sql
+-- params: userId
+-- key-param: userId = users.id
+```
+
+Filter predicate parameters are scoped by predicate name:
+
+```sql
+-- predicate: byId(id) = u.id = $1
+-- key-param: byId.id = users.id
+```
+
+The target must resolve to a supported primary key column or a foreign key
+column that references one, and its PostgreSQL payload type must match. JDBC
+code reads and binds through the wrapper's underlying scalar; no runtime
+dependency or custom SQL parser is added. Result wrappers are applied only when
+pgjdbc reports a base table and column and the described PostgreSQL type agrees
+with the key. Expressions and ambiguous origins retain their scalar type.
 

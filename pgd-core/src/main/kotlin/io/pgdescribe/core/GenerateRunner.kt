@@ -96,7 +96,17 @@ internal fun planGeneration(config: CheckConfig, codegen: CodeGenConfig, analysi
             hint = "Rename the type or label, or map it to text in pgd.toml under [types].",
         )
     }
-    val diagnostics = (analysis.diagnostics + problems + enumProblems)
+    val keyProblems = registry.keyProblems.map { problem ->
+        Diagnostic(
+            severity = Severity.ERROR,
+            code = Diagnostic.KEY_TYPE,
+            file = config.migrationsDir.toString(),
+            line = 1,
+            message = problem,
+            hint = "Rename or move the colliding table so each generated key wrapper has a unique Kotlin name.",
+        )
+    }
+    val diagnostics = (analysis.diagnostics + problems + enumProblems + keyProblems)
         .sortedWith(compareBy({ it.file }, { it.line }, { it.code }))
     return GenerationPlan(analysis.copy(diagnostics = diagnostics), files, queries)
 }

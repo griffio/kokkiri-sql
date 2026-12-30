@@ -70,7 +70,7 @@ class GeneratedCodeTest {
         withSchema { connection ->
             val inserted = connection.insertUser(email = "ada@example.com", displayName = "Ada")
             assertNotNull(inserted)
-            assertTrue(inserted.id > 0)
+            assertTrue(inserted.id.value > 0)
 
             val found = connection.findUserByEmail("ada@example.com")
             assertNotNull(found)
@@ -102,7 +102,7 @@ class GeneratedCodeTest {
             val grace = connection.insertUser("grace@example.org", "Grace")!!
             val inactive = connection.insertUser("inactive@example.com", "Ada")!!
             connection.prepareStatement("UPDATE users SET active = false WHERE id = ?").use { statement ->
-                statement.setLong(1, inactive.id)
+                statement.setLong(1, inactive.id.value)
                 statement.executeUpdate()
             }
 
@@ -144,7 +144,7 @@ class GeneratedCodeTest {
 
             val users = connection.findActiveUsers(OffsetDateTime.now().minusDays(1)) {
                     id, email, displayName, _ ->
-                ActiveUser(checkNotNull(id), displayName ?: email.orEmpty())
+                ActiveUser(checkNotNull(id).value, displayName ?: email.orEmpty())
             }
 
             // No FindActiveUsersRow was ever allocated, and ActiveUser is
@@ -159,7 +159,7 @@ class GeneratedCodeTest {
             connection.insertUser(email = "ada@example.com", displayName = "Ada")
 
             val user = connection.findUserByEmail("ada@example.com") { id, email, _, _ ->
-                ActiveUser(id, email)
+                ActiveUser(id.value, email)
             }
 
             assertEquals("ada@example.com", assertNotNull(user).label)
@@ -314,7 +314,7 @@ class GeneratedCodeTest {
             val user = connection.insertUser(email = "ada@example.com", displayName = "Ada")!!
             // No `!!` at the call site: the return type is not nullable.
             val event = connection.recordEvent(user.id, "deploy", Mood.HAPPY)
-            assertTrue(event.id > 0)
+            assertTrue(event.id.value > 0)
             assertEquals(1L, connection.countEvents())
         }
     }
