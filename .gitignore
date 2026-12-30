@@ -9,3 +9,4 @@ build/
 !/benchmark/fixtures/**/*.sql
 !/example/db/**/*.sql
 !/gradle/wrapper/gradle-wrapper.jar
+.codex/config.toml
